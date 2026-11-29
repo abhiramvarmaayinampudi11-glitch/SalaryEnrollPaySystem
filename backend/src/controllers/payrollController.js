@@ -1,7 +1,7 @@
 /**
  * Payroll Controller
- * Handles incoming REST requests for payroll, PF, ESIC, tax, gratuity,
- * monthly salary calculations, statutory contribution engine, and payroll record persistence.
+ * Handles incoming REST requests for payroll calculations, previews, monthly/employee queries,
+ * processing, finalization, and AI summaries.
  */
 
 const { calculatePayroll } = require('../services/payrollCalculator');
@@ -13,21 +13,27 @@ const { calculateProfessionalTax, estimateGratuity, estimateTds } = require('../
 const { resolveApplicableRule } = require('./statutoryRuleController');
 const {
   processEmployeePayroll,
+  previewPayrollCalculation,
   processPayrollBatch,
-  updatePayrollStatus
+  getMonthlyPayrollSummary,
+  getEmployeePayrollHistory,
+  verifyMonthlyPayroll,
+  finalizeMonthlyPayroll,
+  updatePayrollStatus,
+  reversePayrollRecord,
+  reverseMonthlyPayroll,
+  correctPayrollRecord,
+  getPayrollAuditLogs
 } = require('../services/payrollProcessingService');
+const { generatePayrollAiSummary } = require('../services/aiSummaryService');
 const PayrollRecord = require('../models/PayrollRecord');
-const Employee = require('../models/Employee');
-const SalaryStructure = require('../models/SalaryStructure');
 const inMemoryStore = require('../services/inMemoryStore');
 const { isDbConnected } = require('../config/database');
+const { sendErrorResponse } = require('../middleware/errorHandler');
+const { ROLES } = require('../middleware/auth');
 
 /**
  * POST /api/payroll/statutory/calculate
- * Separate Statutory Contribution Calculation Engine endpoint.
- * Calculates Employee EPF & ESIC, Employer EPF, EPS, EDLI, and Employer ESIC independently.
- * Fetches dynamic rules from MongoDB/In-Memory store, respects employee eligibility & age,
- * and maintains immutable rule snapshot.
  */
 async function calculateStatutoryContributionsEndpoint(req, res, next) {
   try {
@@ -45,10 +51,6 @@ async function calculateStatutoryContributionsEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/monthly-salary/calculate
- * Reusable Monthly Salary Calculation Engine
- * Gross = Basic Pay + Allowances + OT + Bonus
- * Total Deductions = Employee PF + Employee ESIC + Advance Recovery + Other Deductions (+ PT + TDS)
- * Net = Gross - Total Deductions
  */
 async function calculateMonthlySalaryEndpoint(req, res, next) {
   try {
@@ -66,7 +68,6 @@ async function calculateMonthlySalaryEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/calculate
- * Pure in-memory calculation of an employee's monthly payroll breakdown.
  */
 async function calculateFullPayroll(req, res, next) {
   try {
@@ -118,20 +119,33 @@ async function calculateFullPayroll(req, res, next) {
 }
 
 /**
+ * POST /api/payroll/preview
+ * Non-persisting calculation preview using either an enrolled employeeId or an inline salaryStructure.
+ */
+async function previewPayrollEndpoint(req, res, next) {
+  try {
+    const result = await previewPayrollCalculation(req.body);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Payroll calculation preview generated successfully (not persisted).',
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
  * POST /api/payroll/process
- * Unified monthly payroll processing endpoint.
- * Accepts single employee payload or batch employees array.
- * Retrieves employee, active salary structure, resolves applicable statutory rules,
- * computes attendance proration, gross, independent statutory contributions (EPF, EPS, EDLI, ESIC),
- * non-statutory deductions, net salary, and isolated employer CTC.
- * Enforces period uniqueness and allows recalculation ONLY in 'DRAFT' status.
+ * Unified monthly payroll processing endpoint (single or batch).
  */
 async function processPayrollEndpoint(req, res, next) {
   try {
     const { employees } = req.body || {};
 
     if (Array.isArray(employees) && employees.length > 0) {
-      const batchResult = await processPayrollBatch(req.body);
+      const batchResult = await processPayrollBatch(req.body, { actor: req.user });
       return res.status(200).json({
         success: true,
         message: `Batch payroll processing completed. Processed ${batchResult.processed} of ${batchResult.total} employees.`,
@@ -139,7 +153,7 @@ async function processPayrollEndpoint(req, res, next) {
       });
     }
 
-    const outcome = await processEmployeePayroll(req.body);
+    const outcome = await processEmployeePayroll(req.body, { actor: req.user });
     const statusCode = outcome.isRecalculation ? 200 : 201;
     const message = outcome.isRecalculation
       ? `Payroll for ${outcome.record.employeeId} for period ${outcome.record.month}/${outcome.record.year} recalculated successfully (Version ${outcome.record.version}).`
@@ -158,7 +172,7 @@ async function processPayrollEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/process/:employeeId
- * Processes monthly payroll for an enrolled employee via URL parameter (backwards compatibility).
+ * Processes monthly payroll for an enrolled employee via URL parameter.
  */
 async function processAndSavePayroll(req, res, next) {
   try {
@@ -166,7 +180,7 @@ async function processAndSavePayroll(req, res, next) {
       ...req.body,
       employeeId: req.params.employeeId
     };
-    const outcome = await processEmployeePayroll(payload);
+    const outcome = await processEmployeePayroll(payload, { actor: req.user });
     const statusCode = outcome.isRecalculation ? 200 : 201;
 
     return res.status(statusCode).json({
@@ -181,15 +195,229 @@ async function processAndSavePayroll(req, res, next) {
 }
 
 /**
+ * GET /api/payroll/monthly or GET /api/payroll/monthly/:year/:month
+ * Retrieves aggregated monthly payroll summary and records for a period.
+ */
+async function getMonthlyPayrollEndpoint(req, res, next) {
+  try {
+    const month = req.params.month ?? req.query.month;
+    const year = req.params.year ?? req.query.year;
+    const { department, status } = req.query;
+
+    const result = await getMonthlyPayrollSummary({ month, year, department, status });
+
+    return res.status(200).json({
+      success: true,
+      message: `Monthly payroll summary for ${result.period.month}/${result.period.year} retrieved successfully.`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/payroll/employee/:employeeId
+ * Retrieves payroll history and summary for a specific employee.
+ */
+async function getEmployeePayrollEndpoint(req, res, next) {
+  try {
+    const { employeeId } = req.params;
+    const { month, year, status } = req.query;
+
+    const result = await getEmployeePayrollHistory({ employeeId, month, year, status });
+
+    return res.status(200).json({
+      success: true,
+      message: `Payroll records for employee ${result.employee.employeeId} retrieved successfully.`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/monthly/verify or GET /api/payroll/monthly/verify
+ * Runs pre-finalization verification across all records for a month/year without locking.
+ */
+async function verifyMonthlyPayrollEndpoint(req, res, next) {
+  try {
+    const month = req.params.month ?? req.body?.month ?? req.query?.month;
+    const year = req.params.year ?? req.body?.year ?? req.query?.year;
+    const employeeIds = req.body?.employeeIds;
+
+    const result = await verifyMonthlyPayroll({ month, year, employeeIds });
+    return res.status(200).json({
+      success: true,
+      message: result.verified
+        ? `All ${result.checkedCount} payroll record(s) for ${result.period.month}/${result.period.year} passed pre-finalization verification.`
+        : `Pre-finalization verification found ${result.issues.length} issue(s) for ${result.period.month}/${result.period.year}.`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/monthly/finalize
+ * Verifies and finalizes all DRAFT/PROCESSED payroll records for a given month and year.
+ */
+async function finalizeMonthlyPayrollEndpoint(req, res, next) {
+  try {
+    const month = req.params.month ?? req.body.month;
+    const year = req.params.year ?? req.body.year;
+    const { employeeIds, remarks, expectedLockVersion } = req.body || {};
+    const finalizedBy = req.user?.id || req.user?.name || 'Administrator';
+
+    const result = await finalizeMonthlyPayroll({
+      month,
+      year,
+      employeeIds,
+      finalizedBy,
+      actor: req.user,
+      remarks,
+      expectedLockVersion
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Monthly payroll for ${result.period.month}/${result.period.year} finalized (${result.finalizedCount} record(s) locked).`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/monthly/reverse
+ * Controlled reversal of FINALIZED payroll records for a given month and year.
+ */
+async function reverseMonthlyPayrollEndpoint(req, res, next) {
+  try {
+    const { month, year, employeeIds, reason } = req.body || {};
+    const result = await reverseMonthlyPayroll({
+      month,
+      year,
+      employeeIds,
+      actor: req.user,
+      reason
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Reversed ${result.reversedCount} finalized payroll record(s) for ${result.period.month}/${result.period.year}.`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/records/:id/reverse
+ * Controlled reversal of a single FINALIZED payroll record with mandatory reason.
+ */
+async function reversePayrollRecordEndpoint(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { reason, expectedLockVersion } = req.body || {};
+    const reversed = await reversePayrollRecord({
+      recordId: id,
+      actor: req.user,
+      reason,
+      expectedLockVersion
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Payroll record ${id} reversed and locked with audit trail.`,
+      data: reversed
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/records/:id/correct
+ * Controlled correction of a FINALIZED or REVERSED payroll record with authorization & reason.
+ */
+async function correctPayrollRecordEndpoint(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { reason, expectedLockVersion, ...updates } = req.body || {};
+    const corrected = await correctPayrollRecord({
+      recordId: id,
+      updates,
+      actor: req.user,
+      reason,
+      expectedLockVersion
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Controlled correction applied to payroll record ${id} (new status: ${corrected.status}, version: ${corrected.version}).`,
+      data: corrected
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * GET /api/payroll/audit-logs & GET /api/payroll/records/:id/audit-logs
+ * Retrieves immutable payroll audit log entries.
+ */
+async function getAuditLogsEndpoint(req, res, next) {
+  try {
+    const { month, year, employeeId, action } = req.query;
+    const payrollRecordId = req.params.id || req.query.payrollRecordId;
+    const logs = await getPayrollAuditLogs({ month, year, employeeId, action, payrollRecordId });
+
+    return res.status(200).json({
+      success: true,
+      count: logs.length,
+      data: logs
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/payroll/ai-summary
+ * Generates AI-assisted executive, compliance, and anomaly summary for a payroll period.
+ */
+async function generateAiSummaryEndpoint(req, res, next) {
+  try {
+    const result = await generatePayrollAiSummary(req.body || {});
+
+    return res.status(200).json({
+      success: true,
+      message: `AI payroll summary generated successfully (${result.mode} mode).`,
+      data: result
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
  * PATCH /api/payroll/records/:id/status
- * Updates workflow status of a payroll record ('DRAFT' -> 'PROCESSED' -> 'FINALIZED' -> 'PAID').
- * Records in 'FINALIZED' or 'PAID' status are locked against recalculation.
+ * Updates workflow status of a payroll record.
  */
 async function updatePayrollStatusEndpoint(req, res, next) {
   try {
     const { id } = req.params;
-    const { status } = req.body;
-    const updated = await updatePayrollStatus(id, status);
+    const { status, reason, expectedLockVersion } = req.body;
+    const updated = await updatePayrollStatus(id, status, {
+      actor: req.user,
+      reason,
+      expectedLockVersion
+    });
 
     return res.status(200).json({
       success: true,
@@ -207,13 +435,25 @@ async function updatePayrollStatusEndpoint(req, res, next) {
  */
 async function getPayrollRecords(req, res, next) {
   try {
-    const { employeeId, month, year } = req.query;
+    let { employeeId, month, year, status } = req.query;
+
+    if (req.user?.role === ROLES.EMPLOYEE) {
+      if (employeeId && employeeId.toUpperCase().trim() !== req.user.employeeId) {
+        return sendErrorResponse(res, req, {
+          status: 403,
+          code: 'FORBIDDEN',
+          message: 'Forbidden: Employees can only query their own payroll records.'
+        });
+      }
+      employeeId = req.user.employeeId;
+    }
 
     if (isDbConnected()) {
       const filter = {};
       if (employeeId) filter.employeeId = employeeId.toUpperCase().trim();
       if (month) filter.month = Number(month);
       if (year) filter.year = Number(year);
+      if (status) filter.status = status.toUpperCase().trim();
 
       const records = await PayrollRecord.find(filter).sort({ year: -1, month: -1 }).lean();
       return res.status(200).json({
@@ -223,7 +463,7 @@ async function getPayrollRecords(req, res, next) {
       });
     }
 
-    const records = inMemoryStore.findPayrollRecords({ employeeId, month, year });
+    const records = inMemoryStore.findPayrollRecords({ employeeId, month, year, status });
     return res.status(200).json({
       success: true,
       count: records.length,
@@ -242,43 +482,28 @@ async function getPayrollRecordById(req, res, next) {
   try {
     const { id } = req.params;
 
+    let record = null;
     if (isDbConnected()) {
-      let record = null;
       if (id.match(/^[0-9a-fA-F]{24}$/)) {
         record = await PayrollRecord.findById(id).lean();
       }
-      if (!record) {
-        record = await PayrollRecord.findOne({ _id: id }).lean();
-      }
+    } else {
+      record = inMemoryStore.findPayrollRecordById(id);
+    }
 
-      if (!record) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Payroll record not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-        data: record
+    if (!record) {
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Payroll record not found with ID: ${id}`
       });
     }
 
-    const record = inMemoryStore.findPayrollRecordById(id);
-    if (!record) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Payroll record not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+    if (req.user?.role === ROLES.EMPLOYEE && record.employeeId !== req.user.employeeId) {
+      return sendErrorResponse(res, req, {
+        status: 403,
+        code: 'FORBIDDEN',
+        message: 'Forbidden: Employees can only view their own payroll records.'
       });
     }
 
@@ -293,7 +518,6 @@ async function getPayrollRecordById(req, res, next) {
 
 /**
  * POST /api/payroll/pf/calculate
- * Calculate PF, EPS, EDLI and employer contributions
  */
 async function calculatePfEndpoint(req, res, next) {
   try {
@@ -312,7 +536,6 @@ async function calculatePfEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/esic/calculate
- * Calculate ESIC employee and employer contributions
  */
 async function calculateEsicEndpoint(req, res, next) {
   try {
@@ -331,7 +554,6 @@ async function calculateEsicEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/tax/calculate
- * Calculate Professional Tax and applicable TDS estimates
  */
 async function calculateTaxEndpoint(req, res, next) {
   try {
@@ -371,7 +593,6 @@ async function calculateTaxEndpoint(req, res, next) {
 
 /**
  * POST /api/payroll/gratuity/calculate
- * Calculate gratuity estimate under Payment of Gratuity Act
  */
 async function calculateGratuityEndpoint(req, res, next) {
   try {
@@ -398,8 +619,18 @@ module.exports = {
   calculateStatutoryContributionsEndpoint,
   calculateMonthlySalaryEndpoint,
   calculateFullPayroll,
+  previewPayrollEndpoint,
   processPayrollEndpoint,
   processAndSavePayroll,
+  getMonthlyPayrollEndpoint,
+  getEmployeePayrollEndpoint,
+  verifyMonthlyPayrollEndpoint,
+  finalizeMonthlyPayrollEndpoint,
+  reverseMonthlyPayrollEndpoint,
+  reversePayrollRecordEndpoint,
+  correctPayrollRecordEndpoint,
+  getAuditLogsEndpoint,
+  generateAiSummaryEndpoint,
   updatePayrollStatusEndpoint,
   getPayrollRecords,
   getPayrollRecordById,

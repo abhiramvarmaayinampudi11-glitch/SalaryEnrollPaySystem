@@ -1,6 +1,6 @@
 /**
  * Employee Controller
- * Manages Employee enrollment, profile updates, and salary structures.
+ * Manages Employee enrollment, profile retrieval, updates, and salary structures.
  * Supports both MongoDB (live) and In-Memory fallback (offline/mock) modes.
  */
 
@@ -8,6 +8,18 @@ const Employee = require('../models/Employee');
 const SalaryStructure = require('../models/SalaryStructure');
 const inMemoryStore = require('../services/inMemoryStore');
 const { isDbConnected } = require('../config/database');
+const { sendErrorResponse } = require('../middleware/errorHandler');
+
+function computeNominalGross(structure) {
+  return (
+    (Number(structure.basic) || 0) +
+    (Number(structure.da) || 0) +
+    (Number(structure.hra) || 0) +
+    (Number(structure.conveyance) || 0) +
+    (Number(structure.specialAllowance) || 0) +
+    (Number(structure.otherAllowances) || 0)
+  );
+}
 
 /**
  * POST /api/employees
@@ -35,21 +47,17 @@ async function createEmployee(req, res, next) {
     } = req.body;
 
     const normalizedEmployeeId = employeeId.toUpperCase().trim();
+    const normalizedEmail = email.toLowerCase().trim();
 
     if (isDbConnected()) {
-      // Check existing in MongoDB
       const existing = await Employee.findOne({
-        $or: [{ employeeId: normalizedEmployeeId }, { email: email.toLowerCase().trim() }]
+        $or: [{ employeeId: normalizedEmployeeId }, { email: normalizedEmail }]
       });
       if (existing) {
-        return res.status(409).json({
-          success: false,
-          error: {
-            message: 'An employee with this Employee ID or Email already exists.',
-            status: 409,
-            code: 'DUPLICATE_ENTITY',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 409,
+          code: 'DUPLICATE_ENTITY',
+          message: 'An employee with this Employee ID or Email already exists.'
         });
       }
 
@@ -57,7 +65,7 @@ async function createEmployee(req, res, next) {
         employeeId: normalizedEmployeeId,
         firstName,
         lastName,
-        email,
+        email: normalizedEmail,
         department,
         designation,
         joiningDate,
@@ -96,16 +104,14 @@ async function createEmployee(req, res, next) {
     }
 
     // In-Memory Fallback
-    const existingMem = inMemoryStore.findEmployee({ employeeId: normalizedEmployeeId }) || inMemoryStore.findEmployee({ email });
+    const existingMem =
+      inMemoryStore.findEmployee({ employeeId: normalizedEmployeeId }) ||
+      inMemoryStore.findEmployee({ email: normalizedEmail });
     if (existingMem) {
-      return res.status(409).json({
-        success: false,
-        error: {
-          message: 'An employee with this Employee ID or Email already exists.',
-          status: 409,
-          code: 'DUPLICATE_ENTITY',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 409,
+        code: 'DUPLICATE_ENTITY',
+        message: 'An employee with this Employee ID or Email already exists.'
       });
     }
 
@@ -113,7 +119,7 @@ async function createEmployee(req, res, next) {
       employeeId: normalizedEmployeeId,
       firstName,
       lastName,
-      email,
+      email: normalizedEmail,
       department,
       designation,
       joiningDate,
@@ -137,13 +143,7 @@ async function createEmployee(req, res, next) {
         conveyance: salaryStructure.conveyance || 0,
         specialAllowance: salaryStructure.specialAllowance || 0,
         otherAllowances: salaryStructure.otherAllowances || 0,
-        nominalGrossFixed:
-          Number(salaryStructure.basic) +
-          (Number(salaryStructure.da) || 0) +
-          (Number(salaryStructure.hra) || 0) +
-          (Number(salaryStructure.conveyance) || 0) +
-          (Number(salaryStructure.specialAllowance) || 0) +
-          (Number(salaryStructure.otherAllowances) || 0)
+        nominalGrossFixed: computeNominalGross(salaryStructure)
       });
     }
 
@@ -163,17 +163,38 @@ async function createEmployee(req, res, next) {
 /**
  * GET /api/employees
  * Retrieves all employees with their active salary structures.
+ * Supports optional ?department=, ?isActive=true|false, ?search=, ?page=&limit=
  */
 async function getAllEmployees(req, res, next) {
   try {
-    const { department, isActive } = req.query;
+    const { department, isActive, search, page, limit } = req.query;
+
+    const usePagination = page !== undefined || limit !== undefined;
+    const pageNum = page !== undefined ? Number(page) : 1;
+    const limitNum = limit !== undefined ? Number(limit) : 50;
 
     if (isDbConnected()) {
       const filter = {};
-      if (department) filter.department = department;
+      if (department) filter.department = new RegExp(`^${department.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
       if (isActive !== undefined) filter.isActive = isActive === 'true';
+      if (search && search.trim()) {
+        const regex = new RegExp(search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+        filter.$or = [
+          { employeeId: regex },
+          { firstName: regex },
+          { lastName: regex },
+          { email: regex },
+          { designation: regex }
+        ];
+      }
 
-      const employees = await Employee.find(filter).sort({ createdAt: -1 }).lean();
+      const total = await Employee.countDocuments(filter);
+      let query = Employee.find(filter).sort({ createdAt: -1 });
+      if (usePagination) {
+        query = query.skip((pageNum - 1) * limitNum).limit(limitNum);
+      }
+
+      const employees = await query.lean();
       const employeeIds = employees.map((e) => e.employeeId);
       const structures = await SalaryStructure.find({ employeeId: { $in: employeeIds }, isActive: true }).lean();
 
@@ -188,6 +209,8 @@ async function getAllEmployees(req, res, next) {
       return res.status(200).json({
         success: true,
         count: enriched.length,
+        total,
+        ...(usePagination ? { pagination: { page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) } } : {}),
         data: enriched
       });
     }
@@ -195,11 +218,25 @@ async function getAllEmployees(req, res, next) {
     // In-Memory Fallback
     let employees = inMemoryStore.findAllEmployees();
     if (department) {
-      employees = employees.filter((e) => e.department.toLowerCase() === department.toLowerCase());
+      employees = employees.filter((e) => (e.department || '').toLowerCase() === department.trim().toLowerCase());
     }
     if (isActive !== undefined) {
       const activeBool = isActive === 'true';
       employees = employees.filter((e) => e.isActive === activeBool);
+    }
+    if (search && search.trim()) {
+      const term = search.trim().toLowerCase();
+      employees = employees.filter((e) =>
+        [e.employeeId, e.firstName, e.lastName, e.email, e.designation]
+          .filter(Boolean)
+          .some((val) => String(val).toLowerCase().includes(term))
+      );
+    }
+
+    const total = employees.length;
+    if (usePagination) {
+      const start = (pageNum - 1) * limitNum;
+      employees = employees.slice(start, start + limitNum);
     }
 
     const enriched = employees.map((e) => ({
@@ -210,6 +247,8 @@ async function getAllEmployees(req, res, next) {
     return res.status(200).json({
       success: true,
       count: enriched.length,
+      total,
+      ...(usePagination ? { pagination: { page: pageNum, limit: limitNum, totalPages: Math.ceil(total / limitNum) } } : {}),
       data: enriched
     });
   } catch (error) {
@@ -233,14 +272,10 @@ async function getEmployeeById(req, res, next) {
       }
 
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Employee not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Employee not found with ID: ${id}`
         });
       }
 
@@ -256,16 +291,15 @@ async function getEmployeeById(req, res, next) {
     }
 
     // In-Memory Fallback
-    const employee = inMemoryStore.findEmployee({ employeeId: searchId });
+    const employee =
+      inMemoryStore.findEmployee({ employeeId: searchId }) ||
+      inMemoryStore.findAllEmployees().find((e) => e._id === id) ||
+      null;
     if (!employee) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Employee not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Employee not found with ID: ${id}`
       });
     }
 
@@ -290,7 +324,7 @@ async function getEmployeeById(req, res, next) {
 async function updateEmployee(req, res, next) {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = req.body || {};
     const searchId = id.toUpperCase().trim();
 
     if (isDbConnected()) {
@@ -300,28 +334,26 @@ async function updateEmployee(req, res, next) {
       }
 
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Employee not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Employee not found with ID: ${id}`
         });
       }
 
-      // Update employee fields
-      const allowedFields = ['firstName', 'lastName', 'department', 'designation', 'pfEligible', 'capPfAtWageCeiling', 'esicEligible', 'hasDisability', 'stateForPt', 'pan', 'uan', 'esicIpNumber', 'isActive'];
+      const allowedFields = [
+        'firstName', 'lastName', 'email', 'department', 'designation', 'joiningDate',
+        'pfEligible', 'capPfAtWageCeiling', 'esicEligible', 'hasDisability',
+        'stateForPt', 'pan', 'uan', 'esicIpNumber', 'isActive'
+      ];
       allowedFields.forEach((field) => {
         if (updates[field] !== undefined) {
-          employee[field] = updates[field];
+          employee[field] = field === 'email' ? String(updates[field]).toLowerCase().trim() : updates[field];
         }
       });
       await employee.save();
 
-      // Update or create salary structure if provided
-      let structure = null;
+      let structure = await SalaryStructure.findOne({ employeeId: employee.employeeId, isActive: true });
       if (updates.salaryStructure && updates.salaryStructure.basic !== undefined) {
         structure = await SalaryStructure.findOneAndUpdate(
           { employeeId: employee.employeeId },
@@ -345,7 +377,7 @@ async function updateEmployee(req, res, next) {
         message: 'Employee updated successfully.',
         data: {
           employee,
-          salaryStructure: structure
+          salaryStructure: structure || null
         }
       });
     }
@@ -353,36 +385,27 @@ async function updateEmployee(req, res, next) {
     // In-Memory Fallback
     const employee = inMemoryStore.findEmployee({ employeeId: searchId });
     if (!employee) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Employee not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Employee not found with ID: ${id}`
       });
     }
 
-    const updatedEmp = inMemoryStore.updateEmployee(employee.employeeId, updates);
+    const { employeeId: _ignoredId, salaryStructure: incomingStructure, ...profileUpdates } = updates;
+    const updatedEmp = inMemoryStore.updateEmployee(employee.employeeId, profileUpdates);
 
-    let structure = null;
-    if (updates.salaryStructure && updates.salaryStructure.basic !== undefined) {
+    let structure = inMemoryStore.findSalaryStructure(employee.employeeId);
+    if (incomingStructure && incomingStructure.basic !== undefined) {
       structure = inMemoryStore.saveSalaryStructure({
         employeeId: employee.employeeId,
-        basic: updates.salaryStructure.basic,
-        da: updates.salaryStructure.da || 0,
-        hra: updates.salaryStructure.hra || 0,
-        conveyance: updates.salaryStructure.conveyance || 0,
-        specialAllowance: updates.salaryStructure.specialAllowance || 0,
-        otherAllowances: updates.salaryStructure.otherAllowances || 0,
-        nominalGrossFixed:
-          Number(updates.salaryStructure.basic) +
-          (Number(updates.salaryStructure.da) || 0) +
-          (Number(updates.salaryStructure.hra) || 0) +
-          (Number(updates.salaryStructure.conveyance) || 0) +
-          (Number(updates.salaryStructure.specialAllowance) || 0) +
-          (Number(updates.salaryStructure.otherAllowances) || 0)
+        basic: incomingStructure.basic,
+        da: incomingStructure.da || 0,
+        hra: incomingStructure.hra || 0,
+        conveyance: incomingStructure.conveyance || 0,
+        specialAllowance: incomingStructure.specialAllowance || 0,
+        otherAllowances: incomingStructure.otherAllowances || 0,
+        nominalGrossFixed: computeNominalGross(incomingStructure)
       });
     }
 
@@ -391,7 +414,7 @@ async function updateEmployee(req, res, next) {
       message: 'Employee updated successfully (In-Memory mode).',
       data: {
         employee: updatedEmp,
-        salaryStructure: structure
+        salaryStructure: structure || null
       }
     });
   } catch (error) {
@@ -411,14 +434,10 @@ async function deleteEmployee(req, res, next) {
     if (isDbConnected()) {
       const employee = await Employee.findOneAndDelete({ employeeId: searchId });
       if (!employee) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Employee not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Employee not found with ID: ${id}`
         });
       }
       await SalaryStructure.deleteMany({ employeeId: searchId });
@@ -429,17 +448,12 @@ async function deleteEmployee(req, res, next) {
       });
     }
 
-    // In-Memory Fallback
     const deleted = inMemoryStore.deleteEmployee(searchId);
     if (!deleted) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Employee not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Employee not found with ID: ${id}`
       });
     }
 

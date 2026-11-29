@@ -142,7 +142,9 @@ describe('Statutory Rules Management & Admin Authorization', () => {
   });
 
   test('GET /api/statutory-rules/versions: Retrieves version history for a ruleCode', async () => {
-    const { status, data } = await request(`/api/statutory-rules/versions?ruleCode=${testRuleCode}`);
+    const { status, data } = await request(`/api/statutory-rules/versions?ruleCode=${testRuleCode}`, {
+      headers: { 'x-user-role': 'HR' }
+    });
 
     assert.equal(status, 200);
     assert.equal(data.success, true);
@@ -153,7 +155,9 @@ describe('Statutory Rules Management & Admin Authorization', () => {
   });
 
   test('GET /api/statutory-rules/active: Retrieves currently active baseline rule', async () => {
-    const { status, data } = await request('/api/statutory-rules/active');
+    const { status, data } = await request('/api/statutory-rules/active', {
+      headers: { 'x-user-role': 'HR' }
+    });
 
     assert.equal(status, 200);
     assert.equal(data.success, true);
@@ -164,7 +168,9 @@ describe('Statutory Rules Management & Admin Authorization', () => {
 
   test('GET /api/statutory-rules/applicable: Resolves applicable rule for payroll period', async () => {
     // Check for May 2026
-    const { status, data } = await request('/api/statutory-rules/applicable?month=5&year=2026');
+    const { status, data } = await request('/api/statutory-rules/applicable?month=5&year=2026', {
+      headers: { 'x-user-role': 'HR' }
+    });
 
     assert.equal(status, 200);
     assert.equal(data.success, true);
@@ -177,7 +183,9 @@ describe('Statutory Rules Management & Admin Authorization', () => {
 
   test('GET /api/statutory-rules/applicable: Returns clear error if no rule exists for date', async () => {
     // Extremely early historical date prior to any effectiveFrom (e.g. year 1970)
-    const { status, data } = await request('/api/statutory-rules/applicable?date=1970-01-01');
+    const { status, data } = await request('/api/statutory-rules/applicable?date=1970-01-01', {
+      headers: { 'x-user-role': 'HR' }
+    });
 
     assert.equal(status, 404);
     assert.equal(data.success, false);
@@ -187,7 +195,9 @@ describe('Statutory Rules Management & Admin Authorization', () => {
 
   test('GET /api/statutory-rules/:id: Retrieves rule by ID', async () => {
     assert.ok(createdRuleId);
-    const { status, data } = await request(`/api/statutory-rules/${createdRuleId}`);
+    const { status, data } = await request(`/api/statutory-rules/${createdRuleId}`, {
+      headers: { 'x-user-role': 'HR' }
+    });
 
     assert.equal(status, 200);
     assert.equal(data.success, true);
@@ -218,6 +228,7 @@ describe('Payroll Calculation Integration & Statutory Rule Snapshotting', () => 
     // Enroll employee
     await request('/api/employees', {
       method: 'POST',
+      headers: { 'x-admin-role': 'admin' },
       body: {
         employeeId: empId,
         firstName: 'Divya',
@@ -238,6 +249,7 @@ describe('Payroll Calculation Integration & Statutory Rule Snapshotting', () => 
   test('POST /api/payroll/process/:employeeId: Embeds statutoryRuleSnapshot into PayrollRecord', async () => {
     const { status, data } = await request(`/api/payroll/process/${empId}`, {
       method: 'POST',
+      headers: { 'x-admin-role': 'admin' },
       body: {
         month: 6,
         year: 2026,
