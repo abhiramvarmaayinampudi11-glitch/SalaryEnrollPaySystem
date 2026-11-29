@@ -376,7 +376,8 @@ describe('MongoDB Models, Indexes & Connected-Mode Persistence Paths', () => {
   });
 
   test('MongoDB connected path handles duplicate key (11000 -> 409 DUPLICATE_ENTITY) cleanly', async () => {
-    const connMock = mock.getter(mongoose.connection, 'readyState', () => 1);
+    const prevReadyState = mongoose.connection._readyState;
+    mongoose.connection._readyState = 1;
     const findOneMock = mock.method(MonthlyPayroll, 'findOne', () => ({ lean: async () => null }));
     const empMock = mock.method(Employee, 'findOne', () => ({
       lean: async () => ({ _id: '507f1f77bcf86cd799439011', employeeId: 'EMP_MDB', firstName: 'DB', lastName: 'User', pfEligible: true })
@@ -410,8 +411,19 @@ describe('MongoDB Models, Indexes & Connected-Mode Persistence Paths', () => {
         () => processEmployeePayroll({ employeeId: 'EMP_MDB', month: 5, year: 2026 }),
         (err) => err.status === 409 && err.code === 'DUPLICATE_ENTITY'
       );
+
+      // Verify HTTP REST endpoint also returns HTTP 409 DUPLICATE_ENTITY
+      const adminToken = signJwt({ sub: 'admin-mdb', role: 'ADMIN' });
+      const httpRes = await request('/api/payroll/process', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}` },
+        body: { employeeId: 'EMP_MDB', month: 5, year: 2026 }
+      });
+      assert.equal(httpRes.status, 409);
+      assert.equal(httpRes.data.success, false);
+      assert.equal(httpRes.data.error.code, 'DUPLICATE_ENTITY');
     } finally {
-      connMock.mock.restore();
+      mongoose.connection._readyState = prevReadyState;
       findOneMock.mock.restore();
       empMock.mock.restore();
       salMock.mock.restore();
