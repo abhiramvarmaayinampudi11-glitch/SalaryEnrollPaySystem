@@ -1,11 +1,30 @@
 /**
  * MonthlyPayroll Mongoose Model
- * Persists finalized and draft monthly payroll breakdowns, attendance records,
- * itemized earnings, deductions, net salary, employer contributions, and statutory rule snapshots.
- * Enforces period uniqueness via compound index on { employeeId, month, year }.
+ * Persists monthly payroll breakdowns, attendance, earnings, deductions, net salary,
+ * employer contributions, immutable statutory rule snapshots, lock state, reversal/correction metadata,
+ * and embedded audit logs.
  */
 
 const mongoose = require('mongoose');
+
+const auditLogEntrySchema = new mongoose.Schema(
+  {
+    eventId: { type: String, required: true },
+    action: { type: String, required: true },
+    fromStatus: { type: String, default: null },
+    toStatus: { type: String, default: null },
+    actorId: { type: String, required: true },
+    actorRole: { type: String, required: true },
+    month: { type: Number, required: true },
+    year: { type: Number, required: true },
+    employeeId: { type: String, required: true },
+    reason: { type: String, default: '' },
+    lockVersion: { type: Number, default: 1 },
+    metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
+    timestamp: { type: Date, default: Date.now }
+  },
+  { _id: false }
+);
 
 const monthlyPayrollSchema = new mongoose.Schema(
   {
@@ -132,12 +151,23 @@ const monthlyPayrollSchema = new mongoose.Schema(
       required: true
     },
 
-    // Status: Recalculation allowed ONLY in DRAFT status
+    // Workflow Status & Lock Management
     status: {
       type: String,
-      enum: ['DRAFT', 'PROCESSED', 'FINALIZED', 'PAID'],
+      enum: ['DRAFT', 'PROCESSED', 'FINALIZED', 'REVERSED', 'PAID'],
       default: 'DRAFT',
       index: true
+    },
+
+    isLocked: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+
+    lockVersion: {
+      type: Number,
+      default: 1
     },
 
     version: {
@@ -148,6 +178,56 @@ const monthlyPayrollSchema = new mongoose.Schema(
     recalculatedAt: {
       type: Date,
       default: null
+    },
+
+    finalizedAt: {
+      type: Date,
+      default: null
+    },
+
+    finalizedBy: {
+      type: String,
+      default: null
+    },
+
+    reversedAt: {
+      type: Date,
+      default: null
+    },
+
+    reversedBy: {
+      type: String,
+      default: null
+    },
+
+    reversalReason: {
+      type: String,
+      default: null
+    },
+
+    correctedAt: {
+      type: Date,
+      default: null
+    },
+
+    correctedBy: {
+      type: String,
+      default: null
+    },
+
+    correctionReason: {
+      type: String,
+      default: null
+    },
+
+    revisionHistory: {
+      type: [mongoose.Schema.Types.Mixed],
+      default: []
+    },
+
+    auditLogs: {
+      type: [auditLogEntrySchema],
+      default: []
     },
 
     paymentDate: {

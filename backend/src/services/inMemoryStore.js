@@ -13,6 +13,8 @@ class InMemoryStore {
     this.salaryStructures = new Map();
     this.payrollRecords = new Map();
     this.contributionRules = new Map();
+    this.payrollAuditLogs = [];
+    this.exportBatches = [];
 
     this.initDefaultStatutoryRules();
   }
@@ -96,6 +98,17 @@ class InMemoryStore {
     return null;
   }
 
+  findRuleByIdOrCode(idOrCode) {
+    const byId = this.findRuleById(idOrCode);
+    if (byId) return byId;
+
+    const normalizedCode = String(idOrCode || '').toUpperCase().trim();
+    const versions = this.contributionRules.get(normalizedCode);
+    if (!versions || versions.length === 0) return null;
+
+    return [...versions].sort((a, b) => b.version - a.version)[0];
+  }
+
   findApplicableRule(targetDate = new Date()) {
     const date = new Date(targetDate);
     let matchedRules = [];
@@ -118,10 +131,31 @@ class InMemoryStore {
   }
 
   updateRule(id, updates) {
-    const rule = this.findRuleById(id);
+    const rule = this.findRuleByIdOrCode(id);
     if (!rule) return null;
 
-    Object.assign(rule, updates, { updatedAt: new Date() });
+    const {
+      pf,
+      esic,
+      pt,
+      gratuity,
+      tds,
+      ruleCode: _ignoredCode,
+      version: _ignoredVersion,
+      ...rest
+    } = updates;
+
+    if (rest.effectiveFrom !== undefined) rest.effectiveFrom = new Date(rest.effectiveFrom);
+    if (rest.effectiveTo !== undefined) rest.effectiveTo = rest.effectiveTo ? new Date(rest.effectiveTo) : null;
+
+    Object.assign(rule, rest, {
+      ...(pf ? { pf: { ...rule.pf, ...pf } } : {}),
+      ...(esic ? { esic: { ...rule.esic, ...esic } } : {}),
+      ...(pt ? { pt: { ...rule.pt, ...pt } } : {}),
+      ...(gratuity ? { gratuity: { ...rule.gratuity, ...gratuity } } : {}),
+      ...(tds ? { tds: { ...rule.tds, ...tds } } : {}),
+      updatedAt: new Date()
+    });
     return rule;
   }
 
@@ -152,6 +186,7 @@ class InMemoryStore {
       stateForPt: data.stateForPt || 'DEFAULT',
       pan: data.pan || '',
       uan: data.uan || '',
+      esicIpNumber: data.esicIpNumber || '',
       isActive: data.isActive !== undefined ? data.isActive : true,
       createdAt: new Date(),
       updatedAt: new Date()
@@ -219,21 +254,43 @@ class InMemoryStore {
     const existing = this.payrollRecords.get(key);
 
     if (existing) {
-      // Recalculation is permitted ONLY if existing record is in 'DRAFT' status
-      if (existing.status && existing.status !== 'DRAFT' && !options.forceRecalculate) {
-        const error = new Error(`Recalculation rejected: Payroll record for employee ${data.employeeId} for period ${data.month}/${data.year} is locked in '${existing.status}' status. Only records in 'DRAFT' status can be recalculated.`);
+      const existingStatus = existing.status || 'DRAFT';
+      const isEditable = existingStatus === 'DRAFT' || existingStatus === 'PROCESSED';
+      // Normal recalculation is rejected if locked (FINALIZED, REVERSED, PAID)
+      // Also preserve existing DRAFT-only rule unless explicitly permitted by controlled correction
+      if (existingStatus !== 'DRAFT' && !options.allowControlledOverwrite && !options.forceRecalculate) {
+        const error = new Error(
+          `Recalculation rejected: Payroll record for employee ${data.employeeId} for period ${data.month}/${data.year} is locked in '${existingStatus}' status. Only records in 'DRAFT' status can be recalculated.`
+        );
         error.status = 409;
-        error.code = 'RECALCULATION_LOCKED';
+        error.code = existing.isLocked || ['FINALIZED', 'REVERSED', 'PAID'].includes(existingStatus)
+          ? 'RECALCULATION_LOCKED'
+          : 'RECALCULATION_LOCKED';
         throw error;
       }
 
-      // Update existing draft record
+      if (!isEditable && !options.allowControlledOverwrite && !options.forceRecalculate) {
+        const error = new Error(
+          `Modification rejected: Payroll record for employee ${data.employeeId} is locked in '${existingStatus}' status.`
+        );
+        error.status = 409;
+        error.code = 'PAYROLL_LOCKED';
+        throw error;
+      }
+
+      const nextStatus = data.status || existing.status || 'DRAFT';
+      const isLocked = ['FINALIZED', 'REVERSED', 'PAID'].includes(nextStatus);
+
       const updatedRecord = {
         ...existing,
         ...data,
         employeeId: data.employeeId.toUpperCase(),
-        version: (existing.version || 1) + 1,
-        recalculatedAt: new Date(),
+        isLocked,
+        lockVersion: (existing.lockVersion || 1) + 1,
+        version: data.version !== undefined ? data.version : (existing.version || 1) + 1,
+        recalculatedAt: data.recalculatedAt !== undefined ? data.recalculatedAt : new Date(),
+        auditLogs: data.auditLogs || existing.auditLogs || [],
+        revisionHistory: data.revisionHistory || existing.revisionHistory || [],
         updatedAt: new Date()
       };
       this.payrollRecords.set(key, updatedRecord);
@@ -241,13 +298,26 @@ class InMemoryStore {
     }
 
     const id = data._id || `PAY_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const initialStatus = data.status || 'DRAFT';
     const record = {
       _id: id,
       ...data,
       employeeId: data.employeeId.toUpperCase(),
-      status: data.status || 'DRAFT',
+      status: initialStatus,
+      isLocked: ['FINALIZED', 'REVERSED', 'PAID'].includes(initialStatus),
+      lockVersion: 1,
       version: 1,
       recalculatedAt: null,
+      finalizedAt: data.finalizedAt || null,
+      finalizedBy: data.finalizedBy || null,
+      reversedAt: data.reversedAt || null,
+      reversedBy: data.reversedBy || null,
+      reversalReason: data.reversalReason || null,
+      correctedAt: data.correctedAt || null,
+      correctedBy: data.correctedBy || null,
+      correctionReason: data.correctionReason || null,
+      revisionHistory: data.revisionHistory || [],
+      auditLogs: data.auditLogs || [],
       createdAt: new Date(),
       updatedAt: new Date()
     };
@@ -275,12 +345,96 @@ class InMemoryStore {
     return null;
   }
 
-  updatePayrollStatus(id, newStatus) {
+  updatePayrollStatus(id, newStatus, extra = {}) {
     const record = this.findPayrollRecordById(id);
     if (!record) return null;
-    record.status = newStatus.toUpperCase();
+
+    if (extra.expectedLockVersion !== undefined && record.lockVersion !== Number(extra.expectedLockVersion)) {
+      const err = new Error(
+        `Concurrent update conflict: expected lockVersion ${extra.expectedLockVersion}, found ${record.lockVersion}.`
+      );
+      err.status = 409;
+      err.code = 'CONCURRENT_MODIFICATION';
+      throw err;
+    }
+
+    const upperStatus = newStatus.toUpperCase();
+    record.status = upperStatus;
+    record.isLocked = ['FINALIZED', 'REVERSED', 'PAID'].includes(upperStatus);
+    record.lockVersion = (record.lockVersion || 1) + 1;
+
+    if (upperStatus === 'FINALIZED') {
+      record.finalizedAt = extra.finalizedAt || new Date();
+      record.finalizedBy = extra.finalizedBy || record.finalizedBy || 'System';
+    }
+    if (upperStatus === 'REVERSED') {
+      record.reversedAt = extra.reversedAt || new Date();
+      record.reversedBy = extra.reversedBy || 'System';
+      record.reversalReason = extra.reversalReason || '';
+    }
+    if (extra.remarks !== undefined) {
+      record.remarks = extra.remarks;
+    }
+    if (extra.auditEntry) {
+      record.auditLogs = [...(record.auditLogs || []), extra.auditEntry];
+    }
     record.updatedAt = new Date();
     return record;
+  }
+
+  appendAuditLog(entry) {
+    this.payrollAuditLogs.push(entry);
+    return entry;
+  }
+
+  findAuditLogs(query = {}) {
+    let logs = [...this.payrollAuditLogs];
+    if (query.employeeId) {
+      const emp = String(query.employeeId).toUpperCase().trim();
+      logs = logs.filter((l) => l.employeeId === emp);
+    }
+    if (query.month !== undefined) {
+      logs = logs.filter((l) => Number(l.month) === Number(query.month));
+    }
+    if (query.year !== undefined) {
+      logs = logs.filter((l) => Number(l.year) === Number(query.year));
+    }
+    if (query.action) {
+      const act = String(query.action).toUpperCase().trim();
+      logs = logs.filter((l) => l.action === act);
+    }
+    if (query.payrollRecordId) {
+      logs = logs.filter((l) => l.payrollRecordId === query.payrollRecordId);
+    }
+    return logs.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
+  }
+
+  appendExportBatch(batch) {
+    this.exportBatches.push(batch);
+    return batch;
+  }
+
+  findExportBatches(query = {}) {
+    let batches = [...this.exportBatches];
+    if (query.type) {
+      const t = String(query.type).toUpperCase().trim();
+      batches = batches.filter((b) => b.type === t);
+    }
+    if (query.month !== undefined) {
+      batches = batches.filter((b) => Number(b.month) === Number(query.month));
+    }
+    if (query.year !== undefined) {
+      batches = batches.filter((b) => Number(b.year) === Number(query.year));
+    }
+    if (query.status) {
+      const s = String(query.status).toUpperCase().trim();
+      batches = batches.filter((b) => b.status === s);
+    }
+    return batches.sort((a, b) => new Date(b.generatedAt) - new Date(a.generatedAt));
+  }
+
+  findExportBatchById(batchId) {
+    return this.exportBatches.find((b) => b.batchId === batchId || b._id === batchId) || null;
   }
 
   clear() {
@@ -288,6 +442,8 @@ class InMemoryStore {
     this.salaryStructures.clear();
     this.payrollRecords.clear();
     this.contributionRules.clear();
+    this.payrollAuditLogs = [];
+    this.exportBatches = [];
     this.initDefaultStatutoryRules();
   }
 }

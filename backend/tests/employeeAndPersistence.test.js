@@ -33,6 +33,7 @@ async function request(path, options = {}) {
     method: options.method || 'GET',
     headers: {
       'Content-Type': 'application/json',
+      'x-admin-role': 'admin',
       ...(options.headers || {})
     },
     body: options.body ? JSON.stringify(options.body) : undefined

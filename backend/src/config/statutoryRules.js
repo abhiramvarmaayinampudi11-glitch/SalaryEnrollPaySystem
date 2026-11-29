@@ -98,6 +98,52 @@ const STATUTORY_RULES = {
       { min: 1200001, max: 1500000, rate: 0.20 },
       { min: 1500001, max: Infinity, rate: 0.30 }
     ]
+  },
+
+  // Configurable Official Statutory Export Specifications (PF ECR & ESIC Monthly Contribution)
+  exportSpecs: {
+    pf: {
+      code: 'EPFO_ECR_V2',
+      name: 'EPFO Electronic Challan-cum-Return (ECR) Specification',
+      version: '2.0',
+      delimiter: ',',
+      ecrSeparator: '#~#',
+      uanRegex: '^\\d{12}$',
+      columns: [
+        { key: 'employeeId', header: 'Employee ID' },
+        { key: 'employeeName', header: 'Member Name' },
+        { key: 'uan', header: 'UAN' },
+        { key: 'grossWages', header: 'Gross Wages' },
+        { key: 'pfWages', header: 'EPF Wages' },
+        { key: 'epsWages', header: 'EPS Wages' },
+        { key: 'edliWages', header: 'EDLI Wages' },
+        { key: 'employeePf', header: 'EPF Contribution Remitted' },
+        { key: 'employerEps', header: 'EPS Contribution Remitted' },
+        { key: 'employerEpf', header: 'EPF-EPS Difference Remitted' },
+        { key: 'employerEdli', header: 'EDLI Contribution' },
+        { key: 'ncpDays', header: 'NCP Days' },
+        { key: 'refundOfAdvances', header: 'Refund of Advances' }
+      ]
+    },
+    esic: {
+      code: 'ESIC_MC_V1',
+      name: 'ESIC Monthly Contribution CSV Specification',
+      version: '1.0',
+      delimiter: ',',
+      ipNumberRegex: '^\\d{10}(\\d{7})?$',
+      columns: [
+        { key: 'employeeId', header: 'Employee ID' },
+        { key: 'employeeName', header: 'IP Name' },
+        { key: 'esicIpNumber', header: 'IP Number' },
+        { key: 'paidDays', header: 'No of Days for which wages paid' },
+        { key: 'ncpDays', header: 'NCP Days' },
+        { key: 'grossWages', header: 'Gross Wages' },
+        { key: 'esicWages', header: 'Total Monthly Wages' },
+        { key: 'employeeEsic', header: 'Employee ESIC Contribution' },
+        { key: 'employerEsic', header: 'Employer ESIC Contribution' },
+        { key: 'reasonCode', header: 'Reason Code for Zero workings days' }
+      ]
+    }
   }
 };
 
@@ -116,7 +162,11 @@ function getStatutoryConfig(customOverrides = {}) {
       slabs: { ...STATUTORY_RULES.pt.slabs, ...(customOverrides.pt?.slabs || {}) }
     },
     gratuity: { ...STATUTORY_RULES.gratuity, ...(customOverrides.gratuity || {}) },
-    tds: { ...STATUTORY_RULES.tds, ...(customOverrides.tds || {}) }
+    tds: { ...STATUTORY_RULES.tds, ...(customOverrides.tds || {}) },
+    exportSpecs: {
+      pf: { ...STATUTORY_RULES.exportSpecs.pf, ...(customOverrides.exportSpecs?.pf || {}) },
+      esic: { ...STATUTORY_RULES.exportSpecs.esic, ...(customOverrides.exportSpecs?.esic || {}) }
+    }
   };
 }
 

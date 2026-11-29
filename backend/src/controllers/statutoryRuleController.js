@@ -8,6 +8,7 @@ const ContributionRule = require('../models/ContributionRule');
 const inMemoryStore = require('../services/inMemoryStore');
 const { isDbConnected } = require('../config/database');
 const { STATUTORY_RULES } = require('../config/statutoryRules');
+const { sendErrorResponse } = require('../middleware/errorHandler');
 
 /**
  * Helper: Resolve applicable rule for a date from either MongoDB or In-Memory Store
@@ -174,14 +175,10 @@ async function getActiveRule(req, res, next) {
     const rule = await resolveApplicableRule(new Date());
 
     if (!rule) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: 'No currently active statutory rule found.',
-          status: 404,
-          code: 'NO_ACTIVE_RULE',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NO_ACTIVE_RULE',
+        message: 'No currently active statutory rule found.'
       });
     }
 
@@ -203,38 +200,47 @@ async function getApplicableRule(req, res, next) {
   try {
     const { date, month, year } = req.query;
 
+    if ((month !== undefined && year === undefined) || (year !== undefined && month === undefined)) {
+      return sendErrorResponse(res, req, {
+        status: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'Both month and year query parameters must be supplied together.'
+      });
+    }
+
     let targetDate;
     if (date) {
       targetDate = new Date(date);
-    } else if (month && year) {
-      targetDate = new Date(Number(year), Number(month) - 1, 15);
+    } else if (month !== undefined && year !== undefined) {
+      const m = Number(month);
+      const y = Number(year);
+      if (!Number.isInteger(m) || m < 1 || m > 12 || !Number.isInteger(y) || y < 1900) {
+        return sendErrorResponse(res, req, {
+          status: 400,
+          code: 'VALIDATION_ERROR',
+          message: 'month must be an integer (1-12) and year must be a valid 4-digit year.'
+        });
+      }
+      targetDate = new Date(y, m - 1, 15);
     } else {
       targetDate = new Date();
     }
 
     if (isNaN(targetDate.getTime())) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          message: 'Invalid date parameter. Use YYYY-MM-DD or supply both month and year.',
-          status: 400,
-          code: 'INVALID_DATE',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 400,
+        code: 'INVALID_DATE',
+        message: 'Invalid date parameter. Use YYYY-MM-DD or supply both month and year.'
       });
     }
 
     const rule = await resolveApplicableRule(targetDate);
 
     if (!rule) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `No applicable statutory rule found for date: ${targetDate.toISOString().split('T')[0]}.`,
-          status: 404,
-          code: 'NO_APPLICABLE_STATUTORY_RULE',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NO_APPLICABLE_STATUTORY_RULE',
+        message: `No applicable statutory rule found for date: ${targetDate.toISOString().split('T')[0]}.`
       });
     }
 
@@ -314,14 +320,10 @@ async function getRuleById(req, res, next) {
       }
 
       if (!rule) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Statutory rule not found with ID/Code: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Statutory rule not found with ID/Code: ${id}`
         });
       }
 
@@ -331,16 +333,12 @@ async function getRuleById(req, res, next) {
       });
     }
 
-    const rule = inMemoryStore.findRuleById(id) || inMemoryStore.findApplicableRule();
+    const rule = inMemoryStore.findRuleByIdOrCode(id);
     if (!rule) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Statutory rule not found with ID/Code: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Statutory rule not found with ID/Code: ${id}`
       });
     }
 
@@ -360,21 +358,47 @@ async function getRuleById(req, res, next) {
 async function updateRule(req, res, next) {
   try {
     const { id } = req.params;
-    const updates = req.body;
+    const updates = {
+      ...req.body,
+      updatedBy: req.user?.id || req.body?.updatedBy || 'Administrator'
+    };
 
     if (isDbConnected()) {
-      const rule = await ContributionRule.findByIdAndUpdate(id, updates, { new: true });
-      if (!rule) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Statutory rule not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+      let existing = null;
+      if (id.match(/^[0-9a-fA-F]{24}$/)) {
+        existing = await ContributionRule.findById(id);
+      }
+      if (!existing) {
+        existing = await ContributionRule.findOne({ ruleCode: id.toUpperCase().trim() }).sort({ version: -1 });
+      }
+
+      if (!existing) {
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Statutory rule not found with ID: ${id}`
         });
       }
+
+      const {
+        pf,
+        esic,
+        pt,
+        gratuity,
+        tds,
+        ruleCode: _ignoredCode,
+        version: _ignoredVersion,
+        ...rest
+      } = updates;
+
+      Object.assign(existing, rest);
+      if (pf) existing.pf = { ...(existing.pf?.toObject ? existing.pf.toObject() : existing.pf), ...pf };
+      if (esic) existing.esic = { ...(existing.esic?.toObject ? existing.esic.toObject() : existing.esic), ...esic };
+      if (pt) existing.pt = { ...(existing.pt?.toObject ? existing.pt.toObject() : existing.pt), ...pt };
+      if (gratuity) existing.gratuity = { ...(existing.gratuity || {}), ...gratuity };
+      if (tds) existing.tds = { ...(existing.tds || {}), ...tds };
+
+      const rule = await existing.save();
 
       return res.status(200).json({
         success: true,
@@ -385,14 +409,10 @@ async function updateRule(req, res, next) {
 
     const updated = inMemoryStore.updateRule(id, updates);
     if (!updated) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Statutory rule not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Statutory rule not found with ID: ${id}`
       });
     }
 
@@ -415,16 +435,15 @@ async function deleteRule(req, res, next) {
     const { id } = req.params;
 
     if (isDbConnected()) {
-      const rule = await ContributionRule.findByIdAndUpdate(id, { isActive: false }, { new: true });
+      let rule = null;
+      if (id.match(/^[0-9a-fA-F]{24}$/)) {
+        rule = await ContributionRule.findByIdAndUpdate(id, { isActive: false }, { new: true });
+      }
       if (!rule) {
-        return res.status(404).json({
-          success: false,
-          error: {
-            message: `Statutory rule not found with ID: ${id}`,
-            status: 404,
-            code: 'NOT_FOUND',
-            path: req.originalUrl
-          }
+        return sendErrorResponse(res, req, {
+          status: 404,
+          code: 'NOT_FOUND',
+          message: `Statutory rule not found with ID: ${id}`
         });
       }
 
@@ -436,14 +455,10 @@ async function deleteRule(req, res, next) {
 
     const deleted = inMemoryStore.deleteRule(id);
     if (!deleted) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          message: `Statutory rule not found with ID: ${id}`,
-          status: 404,
-          code: 'NOT_FOUND',
-          path: req.originalUrl
-        }
+      return sendErrorResponse(res, req, {
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Statutory rule not found with ID: ${id}`
       });
     }
 

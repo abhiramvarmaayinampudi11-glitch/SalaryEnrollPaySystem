@@ -31,7 +31,7 @@ function roundNearest(value) {
  */
 function roundUp(value) {
   if (value === undefined || value === null || isNaN(value)) return 0;
-  return Math.ceil(Number(value));
+  return Math.ceil(Number(Number(value).toFixed(6)));
 }
 
 /**

@@ -1,6 +1,6 @@
 /**
  * Unified Payroll Processing Service
- * 
+ *
  * Orchestrates and integrates:
  * 1. Employee profile retrieval & eligibility validation
  * 2. Active salary revision / structure lookup
@@ -11,7 +11,7 @@
  * 7. Take-home net salary & isolated employer CTC calculation
  * 8. Period uniqueness and concurrency protection (Compound unique index)
  * 9. Status locking guard: Recalculation allowed ONLY in 'DRAFT' status; rejects 'FINALIZED'/'PAID' with 409 Conflict
- * 10. Concurrency transactions where supported by MongoDB, with atomic fallback
+ * 10. Non-persisting preview calculation, monthly payroll aggregation, employee payroll history, and monthly finalization
  */
 
 const mongoose = require('mongoose');
@@ -24,128 +24,30 @@ const { calculateProfessionalTax, estimateTds } = require('./ptAndTaxCalculator'
 const { round2, safeSum } = require('../utils/mathUtils');
 const inMemoryStore = require('./inMemoryStore');
 const { isDbConnected } = require('../config/database');
+const { AppError } = require('../middleware/errorHandler');
+const {
+  verifyMonthlyPayroll,
+  finalizeMonthlyPayrollLocked,
+  transitionPayrollRecordStatus,
+  reversePayrollRecord,
+  reverseMonthlyPayroll,
+  correctPayrollRecord,
+  getPayrollAuditLogs,
+  buildAuditEntry,
+  persistAuditEntry
+} = require('./payrollLockService');
 
 /**
- * Processes and persists monthly payroll for a single employee.
- *
- * @param {Object} input
- * @param {string} input.employeeId - Employee identifier
- * @param {number} input.month - Payroll month (1-12)
- * @param {number} input.year - Payroll year (>= 2000)
- * @param {number} [input.workingDays=30] - Total calendar or scheduled working days
- * @param {number} [input.paidDays] - Paid working days
- * @param {number} [input.ncpDays=0] - Non-Contributing Period / unpaid leave days
- * @param {number} [input.overtimeHours=0] - Overtime hours worked
- * @param {number} [input.overtimeHourlyRate=0] - Hourly overtime rate
- * @param {number} [input.overtimeAmount=0] - Explicit overtime pay (overrides hours * rate)
- * @param {number} [input.bonus=0] - Performance bonus / incentive
- * @param {number} [input.advanceRecovery=0] - Salary advance / loan deduction
- * @param {number} [input.otherDeductions=0] - Other non-statutory deductions
- * @param {string} [input.prorationMethod='CALENDAR_DAYS'] - Proration method
- * @param {Object} [input.statutoryOptions={}] - Individual statutory options override
- * @param {Object} [input.configOverrides={}] - Rule configuration overrides
- * @param {string} [input.status='DRAFT'] - Initial record status ('DRAFT' | 'PROCESSED')
- * @param {string} [input.remarks=''] - Processing remarks
- * @param {Object} [options={}] - Processing options (e.g. forceRecalculate)
- * @returns {Promise<Object>} Detailed payroll breakdown and persisted MonthlyPayroll record
+ * Shared helper: Computes a complete MonthlyPayroll payload from employee, salary structure,
+ * statutory rule, and attendance/variable inputs without performing any persistence.
  */
-async function processEmployeePayroll(input, options = {}) {
-  // 1. Sanitize & Normalize Required Inputs
-  const normalizedEmpId = String(input.employeeId || '').toUpperCase().trim();
-  if (!normalizedEmpId) {
-    const err = new Error('employeeId is required.');
-    err.status = 400;
-    err.code = 'VALIDATION_ERROR';
-    throw err;
-  }
-
+async function computePayrollRecordPayload(input, { employee, salaryStructure, applicableRule, existing = null }) {
   const month = Number(input.month);
   const year = Number(input.year);
-
-  if (!month || isNaN(month) || month < 1 || month > 12) {
-    const err = new Error('month is required and must be an integer between 1 and 12.');
-    err.status = 400;
-    err.code = 'VALIDATION_ERROR';
-    throw err;
-  }
-
-  if (!year || isNaN(year) || year < 2000) {
-    const err = new Error('year is required and must be a valid 4-digit year >= 2000.');
-    err.status = 400;
-    err.code = 'VALIDATION_ERROR';
-    throw err;
-  }
-
-  // 2. Recalculation Guard: Verify existing record status
-  // Recalculation is permitted ONLY if existing record is in 'DRAFT' status
-  let existing = null;
-  if (isDbConnected()) {
-    existing = await MonthlyPayroll.findOne({
-      employeeId: normalizedEmpId,
-      month,
-      year
-    }).lean();
-  } else {
-    const key = `${normalizedEmpId}_${year}_${month}`;
-    existing = inMemoryStore.payrollRecords.get(key) || null;
-  }
-
-  if (existing) {
-    const currentStatus = existing.status || 'DRAFT';
-    if (currentStatus !== 'DRAFT' && !options.forceRecalculate) {
-      const lockError = new Error(
-        `Recalculation rejected: Payroll record for employee ${normalizedEmpId} for period ${month}/${year} is locked in '${currentStatus}' status. Only records in 'DRAFT' status can be recalculated.`
-      );
-      lockError.status = 409;
-      lockError.code = 'RECALCULATION_LOCKED';
-      throw lockError;
-    }
-  }
-
-  // 3. Retrieve Employee Profile
-  let employee = null;
-  if (isDbConnected()) {
-    employee = await Employee.findOne({ employeeId: normalizedEmpId }).lean();
-  } else {
-    employee = inMemoryStore.findEmployee({ employeeId: normalizedEmpId });
-  }
-
-  if (!employee) {
-    const notFoundError = new Error(`Employee with ID ${normalizedEmpId} not found. Please enroll employee first.`);
-    notFoundError.status = 404;
-    notFoundError.code = 'NOT_FOUND';
-    throw notFoundError;
-  }
-
-  // 4. Retrieve Active Salary Structure / Revision
-  let salaryStructure = null;
-  if (isDbConnected()) {
-    salaryStructure = await SalaryStructure.findOne({ employeeId: normalizedEmpId, isActive: true }).lean();
-  } else {
-    salaryStructure = inMemoryStore.findSalaryStructure(normalizedEmpId);
-  }
-
-  if (!salaryStructure) {
-    const structureError = new Error(`Active salary structure not defined for employee ${normalizedEmpId}.`);
-    structureError.status = 400;
-    structureError.code = 'MISSING_SALARY_STRUCTURE';
-    throw structureError;
-  }
-
-  // 5. Resolve Applicable Statutory Rule for the Payroll Period
   const periodDate = new Date(year, month - 1, 15);
-  const applicableRule = await resolveApplicableRule(periodDate);
+  const normalizedEmpId = String(employee.employeeId || input.employeeId || 'PREVIEW').toUpperCase().trim();
 
-  if (!applicableRule) {
-    const ruleError = new Error(
-      `No applicable statutory rule found for payroll period ${month}/${year}. Please configure an effective statutory rule before running payroll.`
-    );
-    ruleError.status = 422;
-    ruleError.code = 'NO_APPLICABLE_STATUTORY_RULE';
-    throw ruleError;
-  }
-
-  // 6. Extract Attendance & Normalize NCP Days
+  // Extract Attendance & Normalize NCP Days
   const workingDays = input.workingDays ?? input.attendance?.workingDays ?? input.attendance?.totalDays ?? 30;
   const paidDays = input.paidDays ?? input.attendance?.paidDays ?? input.attendance?.presentDays;
   const ncpDays = input.ncpDays ?? input.attendance?.ncpDays ?? input.attendance?.unpaidLeaveDays ?? 0;
@@ -170,11 +72,10 @@ async function processEmployeePayroll(input, options = {}) {
     effectivePaidDays = Math.max(0, totalDays - effectiveNcpDays);
   }
 
-  // Proration factor
   const prorationDivisor = prorationMethod === 'FIXED_30' ? 30 : totalDays;
-  const prorationRatio = round2(effectivePaidDays / prorationDivisor);
+  const prorationRatio = Math.min(1, Math.max(0, round2(effectivePaidDays / prorationDivisor)));
 
-  // 7. Base Earnings from Salary Structure (Nominal vs Attendance Payable)
+  // Base Earnings from Salary Structure (Nominal vs Attendance Payable)
   const nomBasic = Math.max(0, Number(salaryStructure.basic) || 0);
   const nomDa = Math.max(0, Number(salaryStructure.da) || 0);
   const nomHra = Math.max(0, Number(salaryStructure.hra) || 0);
@@ -185,7 +86,6 @@ async function processEmployeePayroll(input, options = {}) {
   const totalNominalAllowances = safeSum(nomHra, nomConveyance, nomSpecial, nomOther);
   const nominalMonthlySalary = safeSum(nomBasic, nomDa, totalNominalAllowances);
 
-  // Attendance-prorated components
   const earnedBasic = round2(nomBasic * prorationRatio);
   const earnedDa = round2(nomDa * prorationRatio);
   const earnedHra = round2(nomHra * prorationRatio);
@@ -200,15 +100,15 @@ async function processEmployeePayroll(input, options = {}) {
 
   // Overtime and Bonus calculation
   const resolvedOt = Number(overtimeAmount) > 0
-    ? Number(overtimeAmount)
+    ? round2(Number(overtimeAmount))
     : round2((Number(overtimeHours) || 0) * (Number(overtimeHourlyRate) || 0));
   const earnedBonus = Math.max(0, Number(bonus) || 0);
 
   // Gross Earnings = Basic + DA + Allowances + OT + Bonus
   const grossEarnings = safeSum(attendancePayableSalary, resolvedOt, earnedBonus);
 
-  // 8. Individual Statutory Eligibility Evaluation
-  let age = input.age || employee.age;
+  // Individual Statutory Eligibility Evaluation
+  let age = input.age ?? employee.age ?? null;
   if (!age && employee.dateOfBirth) {
     const dob = new Date(employee.dateOfBirth);
     if (!isNaN(dob.getTime())) {
@@ -216,7 +116,6 @@ async function processEmployeePayroll(input, options = {}) {
     }
   }
 
-  // EPS ceases at age 58 under EPFO regulations
   let isEpsEligible = true;
   if (age !== null && age !== undefined && Number(age) >= 58) {
     isEpsEligible = false;
@@ -232,7 +131,7 @@ async function processEmployeePayroll(input, options = {}) {
   const hasDisability = Boolean(input.statutoryOptions?.hasDisability ?? employee.hasDisability);
   const stateForPt = input.statutoryOptions?.stateForPt ?? employee.stateForPt ?? 'DEFAULT';
 
-  // 9. Statutory Calculations via Dedicated Engine
+  // Statutory Calculations via Dedicated Engine
   const statutoryBreakdown = await calculateStatutoryContributions({
     employeeId: normalizedEmpId,
     age,
@@ -269,25 +168,29 @@ async function processEmployeePayroll(input, options = {}) {
 
   const employeeEsic = statutoryBreakdown.employeeDeductions?.esic || 0;
   const employerEsic = statutoryBreakdown.employerContributions?.esic?.employerEsic || 0;
-  const totalEmployerEsic = statutoryBreakdown.employerContributions?.esic?.total || employerEsic;
-  const totalEmployerContributions = statutoryBreakdown.employerContributions?.totalEmployerContributions || safeSum(totalEmployerPf, totalEmployerEsic);
+  const totalEmployerContributions = statutoryBreakdown.employerContributions?.totalEmployerContributions || safeSum(totalEmployerPf, employerEsic);
 
-  // 10. Professional Tax & TDS Calculation
+  // Professional Tax & TDS Calculation
   const ptResult = calculateProfessionalTax(grossEarnings, stateForPt, {
     month,
-    gender: employee.gender || 'MALE'
+    gender: employee.gender || input.statutoryOptions?.ptGender || 'MALE',
+    customConfig: applicableRule
   });
-  const professionalTax = ptResult.taxAmount || 0;
+  const professionalTax = ptResult.professionalTax ?? ptResult.taxAmount ?? 0;
 
   const enableTds = Boolean(employee.enableTds || input.enableTds || input.statutoryOptions?.enableTds);
+  const customTds = input.statutoryOptions?.customTds;
   let tds = 0;
   let tdsDetails = null;
-  if (enableTds) {
-    tdsDetails = estimateTds(grossEarnings, 0);
-    tds = tdsDetails.monthlyTds || 0;
+  if (customTds !== undefined && customTds !== null) {
+    tds = Math.max(0, Number(customTds) || 0);
+    tdsDetails = { mode: 'CUSTOM_OVERRIDE', monthlyTdsEstimate: tds };
+  } else if (enableTds) {
+    tdsDetails = estimateTds(grossEarnings, 0, { customConfig: applicableRule });
+    tds = tdsDetails.monthlyTdsEstimate ?? tdsDetails.monthlyTds ?? 0;
   }
 
-  // 11. Deductions Breakdown & Net Take-Home Salary
+  // Deductions Breakdown & Net Take-Home Salary
   const numAdvance = Math.max(0, Number(advanceRecovery) || 0);
   const numOtherDeductions = Math.max(0, Number(otherDeductions) || 0);
 
@@ -302,18 +205,16 @@ async function processEmployeePayroll(input, options = {}) {
 
   const netSalary = round2(Math.max(0, grossEarnings - totalDeductions));
 
-  // 12. Employer CTC (Cost to Company) Isolation
-  // Employer contributions are NEVER deducted from employee net salary
+  // Employer CTC (Cost to Company) Isolation
   const monthlyCtc = round2(grossEarnings + totalEmployerContributions);
   const annualizedCtc = round2(monthlyCtc * 12);
 
-  // 13. Build Complete MonthlyPayroll Record Payload
   const employeeName = `${employee.firstName || ''} ${employee.lastName || ''}`.trim() || employee.name || normalizedEmpId;
   const version = existing ? (existing.version || 1) + 1 : 1;
   const recalculatedAt = existing ? new Date() : null;
 
-  const recordPayload = {
-    employee: employee._id,
+  return {
+    employee: employee._id || null,
     employeeId: normalizedEmpId,
     employeeName,
     department: employee.department || '',
@@ -403,7 +304,7 @@ async function processEmployeePayroll(input, options = {}) {
         ...statutoryBreakdown.eligibilitySummary
       },
       esic: {
-        grossWages,
+        grossWages: grossEarnings,
         esicWages: statutoryBreakdown.wageBreakdown?.esicWages ?? grossEarnings,
         employeeContribution: employeeEsic,
         employerContribution: employerEsic,
@@ -423,8 +324,177 @@ async function processEmployeePayroll(input, options = {}) {
     recalculatedAt,
     remarks: input.remarks || ''
   };
+}
 
-  // 14. Persistence with Concurrency Protection & Transactions
+/**
+ * Resolves employee and active salary structure by employeeId.
+ */
+async function loadEmployeeAndStructure(normalizedEmpId) {
+  let employee = null;
+  let salaryStructure = null;
+
+  if (isDbConnected()) {
+    employee = await Employee.findOne({ employeeId: normalizedEmpId }).lean();
+    if (employee) {
+      salaryStructure = await SalaryStructure.findOne({ employeeId: normalizedEmpId, isActive: true }).lean();
+    }
+  } else {
+    employee = inMemoryStore.findEmployee({ employeeId: normalizedEmpId });
+    if (employee) {
+      salaryStructure = inMemoryStore.findSalaryStructure(normalizedEmpId);
+    }
+  }
+
+  return { employee, salaryStructure };
+}
+
+/**
+ * Aggregates totals across an array of MonthlyPayroll records.
+ */
+function aggregatePayrollTotals(records) {
+  const statusCounts = { DRAFT: 0, PROCESSED: 0, FINALIZED: 0, PAID: 0 };
+  let grossEarnings = 0;
+  let totalDeductions = 0;
+  let netSalary = 0;
+  let employeePf = 0;
+  let employeeEsic = 0;
+  let professionalTax = 0;
+  let tds = 0;
+  let employerPf = 0;
+  let employerEsic = 0;
+  let totalEmployerContributions = 0;
+  let monthlyCtc = 0;
+
+  for (const rec of records) {
+    const st = rec.status || 'DRAFT';
+    if (statusCounts[st] !== undefined) statusCounts[st] += 1;
+
+    grossEarnings = safeSum(grossEarnings, rec.earnings?.grossEarnings ?? rec.earnings?.grossSalary ?? 0);
+    totalDeductions = safeSum(totalDeductions, rec.deductions?.totalDeductions ?? 0);
+    netSalary = safeSum(netSalary, rec.netSalary ?? 0);
+    employeePf = safeSum(employeePf, rec.deductions?.employeePf ?? 0);
+    employeeEsic = safeSum(employeeEsic, rec.deductions?.employeeEsic ?? 0);
+    professionalTax = safeSum(professionalTax, rec.deductions?.professionalTax ?? 0);
+    tds = safeSum(tds, rec.deductions?.tds ?? 0);
+    employerPf = safeSum(employerPf, rec.employerContributions?.pf?.total ?? 0);
+    employerEsic = safeSum(employerEsic, rec.employerContributions?.esic?.total ?? 0);
+    totalEmployerContributions = safeSum(
+      totalEmployerContributions,
+      rec.employerContributions?.totalEmployerContributions ?? rec.employerContributions?.totalEmployerContribution ?? 0
+    );
+    monthlyCtc = safeSum(monthlyCtc, rec.costToCompany?.monthlyCtc ?? 0);
+  }
+
+  return {
+    statusCounts,
+    totals: {
+      grossEarnings,
+      totalDeductions,
+      netSalary,
+      employeePf,
+      employeeEsic,
+      professionalTax,
+      tds,
+      employerPf,
+      employerEsic,
+      totalEmployerContributions,
+      monthlyCtc
+    }
+  };
+}
+
+/**
+ * Processes and persists monthly payroll for a single employee.
+ */
+async function processEmployeePayroll(input, options = {}) {
+  const normalizedEmpId = String(input.employeeId || '').toUpperCase().trim();
+  if (!normalizedEmpId) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'employeeId is required.');
+  }
+
+  const month = Number(input.month);
+  const year = Number(input.year);
+
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'month is required and must be an integer between 1 and 12.');
+  }
+
+  if (!Number.isInteger(year) || year < 2000) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'year is required and must be a valid 4-digit year >= 2000.');
+  }
+
+  // Recalculation Guard: Verify existing record status
+  let existing = null;
+  if (isDbConnected()) {
+    existing = await MonthlyPayroll.findOne({ employeeId: normalizedEmpId, month, year }).lean();
+  } else {
+    existing = inMemoryStore.payrollRecords.get(`${normalizedEmpId}_${year}_${month}`) || null;
+  }
+
+  if (existing) {
+    const currentStatus = existing.status || 'DRAFT';
+    if (currentStatus !== 'DRAFT' && !options.allowControlledOverwrite && !options.forceRecalculate) {
+      throw new AppError(
+        409,
+        'RECALCULATION_LOCKED',
+        `Recalculation rejected: Payroll record for employee ${normalizedEmpId} for period ${month}/${year} is locked in '${currentStatus}' status. Only records in 'DRAFT' status can be recalculated.`
+      );
+    }
+  }
+
+  const { employee, salaryStructure } = await loadEmployeeAndStructure(normalizedEmpId);
+
+  if (!employee) {
+    throw new AppError(404, 'NOT_FOUND', `Employee with ID ${normalizedEmpId} not found. Please enroll employee first.`);
+  }
+
+  if (!salaryStructure) {
+    throw new AppError(400, 'MISSING_SALARY_STRUCTURE', `Active salary structure not defined for employee ${normalizedEmpId}.`);
+  }
+
+  const periodDate = new Date(year, month - 1, 15);
+  const applicableRule = await resolveApplicableRule(periodDate);
+
+  if (!applicableRule) {
+    throw new AppError(
+      422,
+      'NO_APPLICABLE_STATUTORY_RULE',
+      `No applicable statutory rule found for payroll period ${month}/${year}. Please configure an effective statutory rule before running payroll.`
+    );
+  }
+
+  const basePayload = await computePayrollRecordPayload(input, {
+    employee,
+    salaryStructure,
+    applicableRule,
+    existing
+  });
+
+  const actor = options.actor || { id: 'System', role: 'SYSTEM' };
+  const auditEntry = !options.allowControlledOverwrite
+    ? buildAuditEntry({
+        payrollRecordId: existing?._id || null,
+        employeeId: normalizedEmpId,
+        month,
+        year,
+        action: existing ? 'PAYROLL_RECALCULATED' : 'PAYROLL_PROCESSED',
+        fromStatus: existing ? existing.status : null,
+        toStatus: basePayload.status,
+        actor,
+        reason: input.remarks || (existing ? 'Draft recalculation' : 'Initial payroll processing'),
+        lockVersion: existing ? (existing.lockVersion || 1) + 1 : 1
+      })
+    : null;
+
+  const recordPayload = {
+    ...basePayload,
+    ...(options.extraFields || {}),
+    ...(auditEntry
+      ? { auditLogs: [...(existing?.auditLogs || []), auditEntry] }
+      : {})
+  };
+
+  // Persistence with Concurrency Protection & Transactions
   if (isDbConnected()) {
     let savedRecord;
     let session = null;
@@ -433,34 +503,36 @@ async function processEmployeePayroll(input, options = {}) {
       session = await mongoose.startSession();
       session.startTransaction();
     } catch (_) {
-      // Replica set transaction not available (e.g. standalone MongoDB instance)
       session = null;
     }
 
     try {
       if (existing) {
-        // Enforce concurrency lock: record must still be in 'DRAFT' status
+        const matchCondition = options.allowControlledOverwrite
+          ? { _id: existing._id, lockVersion: existing.lockVersion || 1 }
+          : { _id: existing._id, status: 'DRAFT' };
+
         savedRecord = await MonthlyPayroll.findOneAndUpdate(
-          { _id: existing._id, status: 'DRAFT' },
-          recordPayload,
+          matchCondition,
+          {
+            ...recordPayload,
+            ...(options.extraFields ? {} : { lockVersion: (existing.lockVersion || 1) + 1 })
+          },
           { new: true, session: session || undefined }
         );
 
         if (!savedRecord) {
-          const lockErr = new Error(
-            `Recalculation conflict: Payroll record for employee ${normalizedEmpId} for period ${month}/${year} is no longer in 'DRAFT' status.`
+          throw new AppError(
+            409,
+            'RECALCULATION_LOCKED',
+            `Recalculation conflict: Payroll record for employee ${normalizedEmpId} for period ${month}/${year} is locked or modified concurrently.`
           );
-          lockErr.status = 409;
-          lockErr.code = 'RECALCULATION_LOCKED';
-          throw lockErr;
         }
+      } else if (session) {
+        const created = await MonthlyPayroll.create([recordPayload], { session });
+        savedRecord = created[0];
       } else {
-        if (session) {
-          const created = await MonthlyPayroll.create([recordPayload], { session });
-          savedRecord = created[0];
-        } else {
-          savedRecord = await MonthlyPayroll.create(recordPayload);
-        }
+        savedRecord = await MonthlyPayroll.create(recordPayload);
       }
 
       if (session) await session.commitTransaction();
@@ -469,14 +541,12 @@ async function processEmployeePayroll(input, options = {}) {
         try { await session.abortTransaction(); } catch (_) {}
       }
 
-      // MongoDB Unique Index Violation ({ employeeId, month, year })
       if (dbErr.code === 11000) {
-        const dupErr = new Error(
+        throw new AppError(
+          409,
+          'DUPLICATE_ENTITY',
           `Duplicate payroll record: A record already exists for employee ${normalizedEmpId} for period ${month}/${year}.`
         );
-        dupErr.status = 409;
-        dupErr.code = 'DUPLICATE_ENTITY';
-        throw dupErr;
       }
       throw dbErr;
     } finally {
@@ -485,14 +555,22 @@ async function processEmployeePayroll(input, options = {}) {
       }
     }
 
+    if (auditEntry) {
+      auditEntry.payrollRecordId = String(savedRecord._id);
+      await persistAuditEntry(auditEntry);
+    }
+
     return {
       record: savedRecord,
       isRecalculation: Boolean(existing)
     };
   }
 
-  // In-Memory Fallback Persistence
   const savedMemRecord = inMemoryStore.savePayrollRecord(recordPayload, options);
+  if (auditEntry) {
+    auditEntry.payrollRecordId = String(savedMemRecord._id);
+    await persistAuditEntry(auditEntry);
+  }
   return {
     record: savedMemRecord,
     isRecalculation: Boolean(existing)
@@ -500,24 +578,73 @@ async function processEmployeePayroll(input, options = {}) {
 }
 
 /**
+ * Non-persisting calculation preview for an enrolled employee or an inline salary structure.
+ */
+async function previewPayrollCalculation(input) {
+  const now = new Date();
+  const month = input.month !== undefined ? Number(input.month) : (now.getMonth() + 1);
+  const year = input.year !== undefined ? Number(input.year) : now.getFullYear();
+
+  let employee = null;
+  let salaryStructure = input.salaryStructure || null;
+
+  if (input.employeeId) {
+    const normalizedEmpId = String(input.employeeId).toUpperCase().trim();
+    const loaded = await loadEmployeeAndStructure(normalizedEmpId);
+    if (!loaded.employee) {
+      throw new AppError(404, 'NOT_FOUND', `Employee with ID ${normalizedEmpId} not found.`);
+    }
+    employee = loaded.employee;
+    salaryStructure = salaryStructure || loaded.salaryStructure;
+    if (!salaryStructure) {
+      throw new AppError(400, 'MISSING_SALARY_STRUCTURE', `Active salary structure not defined for employee ${normalizedEmpId}.`);
+    }
+  } else {
+    employee = {
+      employeeId: 'PREVIEW_EMP',
+      firstName: 'Preview',
+      lastName: 'Employee',
+      department: input.department || 'Preview',
+      designation: input.designation || 'Staff',
+      pfEligible: input.statutoryOptions?.pfEligible ?? true,
+      capPfAtWageCeiling: input.statutoryOptions?.capPfAtWageCeiling ?? true,
+      esicEligible: input.statutoryOptions?.esicEligible ?? null,
+      hasDisability: Boolean(input.statutoryOptions?.hasDisability),
+      stateForPt: input.statutoryOptions?.stateForPt || 'DEFAULT'
+    };
+  }
+
+  const periodDate = input.effectiveDate ? new Date(input.effectiveDate) : new Date(year, month - 1, 15);
+  const applicableRule = await resolveApplicableRule(periodDate);
+
+  if (!applicableRule) {
+    throw new AppError(
+      422,
+      'NO_APPLICABLE_STATUTORY_RULE',
+      `No applicable statutory rule found for payroll period ${month}/${year}.`
+    );
+  }
+
+  const computed = await computePayrollRecordPayload(
+    { ...input, month, year, status: 'PREVIEW' },
+    { employee, salaryStructure, applicableRule, existing: null }
+  );
+
+  return {
+    isPreview: true,
+    persisted: false,
+    ...computed
+  };
+}
+
+/**
  * Batch processes monthly payroll for multiple employees.
- *
- * @param {Object} batchInput
- * @param {Array<Object>} batchInput.employees - Array of employee payroll input objects
- * @param {number} [batchInput.month] - Default month if not specified in employee object
- * @param {number} [batchInput.year] - Default year if not specified in employee object
- * @param {number} [batchInput.workingDays=30] - Default working days
- * @param {Object} [options={}] - Processing options
- * @returns {Promise<Object>} Batch processing summary with successful and failed records
  */
 async function processPayrollBatch(batchInput, options = {}) {
   const { employees = [], month, year, workingDays = 30 } = batchInput;
 
   if (!Array.isArray(employees) || employees.length === 0) {
-    const err = new Error('employees must be a non-empty array of employee payroll records.');
-    err.status = 400;
-    err.code = 'VALIDATION_ERROR';
-    throw err;
+    throw new AppError(400, 'VALIDATION_ERROR', 'employees must be a non-empty array of employee payroll records.');
   }
 
   const results = {
@@ -561,54 +688,142 @@ async function processPayrollBatch(batchInput, options = {}) {
 }
 
 /**
- * Updates the workflow status of a payroll record.
- * Transitions between: 'DRAFT' -> 'PROCESSED' -> 'FINALIZED' -> 'PAID'
- *
- * @param {string} recordId - Payroll record identifier
- * @param {string} newStatus - Target status
- * @returns {Promise<Object>} Updated payroll record
+ * Retrieves monthly payroll summary and records for a given month and year.
  */
-async function updatePayrollStatus(recordId, newStatus) {
-  const validStatuses = ['DRAFT', 'PROCESSED', 'FINALIZED', 'PAID'];
-  const upperStatus = String(newStatus || '').toUpperCase().trim();
+async function getMonthlyPayrollSummary({ month, year, department, status }) {
+  const numMonth = Number(month);
+  const numYear = Number(year);
 
-  if (!validStatuses.includes(upperStatus)) {
-    const err = new Error(`Invalid status '${newStatus}'. Allowed statuses: ${validStatuses.join(', ')}.`);
-    err.status = 400;
-    err.code = 'VALIDATION_ERROR';
-    throw err;
-  }
-
+  let records = [];
   if (isDbConnected()) {
-    const updated = await MonthlyPayroll.findByIdAndUpdate(
-      recordId,
-      { status: upperStatus },
-      { new: true }
-    );
-
-    if (!updated) {
-      const err = new Error(`Payroll record not found with ID: ${recordId}`);
-      err.status = 404;
-      err.code = 'NOT_FOUND';
-      throw err;
+    const filter = { month: numMonth, year: numYear };
+    if (department) filter.department = new RegExp(`^${department.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    if (status) filter.status = status.toUpperCase().trim();
+    records = await MonthlyPayroll.find(filter).sort({ employeeId: 1 }).lean();
+  } else {
+    records = inMemoryStore.findPayrollRecords({ month: numMonth, year: numYear, status });
+    if (department) {
+      const deptLower = department.trim().toLowerCase();
+      records = records.filter((r) => (r.department || '').toLowerCase() === deptLower);
     }
-
-    return updated;
+    records.sort((a, b) => String(a.employeeId).localeCompare(String(b.employeeId)));
   }
 
-  const updatedMem = inMemoryStore.updatePayrollStatus(recordId, upperStatus);
-  if (!updatedMem) {
-    const err = new Error(`Payroll record not found with ID: ${recordId}`);
-    err.status = 404;
-    err.code = 'NOT_FOUND';
-    throw err;
+  const { statusCounts, totals } = aggregatePayrollTotals(records);
+  const isPeriodFinalized =
+    records.length > 0 &&
+    records.every((r) => r.status === 'FINALIZED' || r.status === 'PAID');
+
+  return {
+    period: { month: numMonth, year: numYear },
+    totalEmployees: records.length,
+    statusCounts,
+    isPeriodFinalized,
+    totals,
+    records
+  };
+}
+
+/**
+ * Retrieves payroll history and summary for a specific employee.
+ */
+async function getEmployeePayrollHistory({ employeeId, month, year, status }) {
+  const normalizedEmpId = String(employeeId || '').toUpperCase().trim();
+  const { employee } = await loadEmployeeAndStructure(normalizedEmpId);
+
+  let records = [];
+  if (isDbConnected()) {
+    const filter = { employeeId: normalizedEmpId };
+    if (month !== undefined) filter.month = Number(month);
+    if (year !== undefined) filter.year = Number(year);
+    if (status) filter.status = status.toUpperCase().trim();
+    records = await MonthlyPayroll.find(filter).sort({ year: -1, month: -1 }).lean();
+  } else {
+    records = inMemoryStore.findPayrollRecords({
+      employeeId: normalizedEmpId,
+      month,
+      year,
+      status
+    }).sort((a, b) => (b.year - a.year) || (b.month - a.month));
   }
 
-  return updatedMem;
+  if (!employee && records.length === 0) {
+    throw new AppError(404, 'NOT_FOUND', `Employee not found with ID: ${employeeId}`);
+  }
+
+  const { statusCounts, totals } = aggregatePayrollTotals(records);
+
+  return {
+    employee: employee
+      ? {
+          employeeId: employee.employeeId,
+          firstName: employee.firstName,
+          lastName: employee.lastName,
+          fullName: `${employee.firstName || ''} ${employee.lastName || ''}`.trim(),
+          department: employee.department,
+          designation: employee.designation
+        }
+      : {
+          employeeId: normalizedEmpId,
+          fullName: records[0]?.employeeName || normalizedEmpId,
+          department: records[0]?.department || '',
+          designation: records[0]?.designation || ''
+        },
+    count: records.length,
+    statusCounts,
+    summary: totals,
+    records
+  };
+}
+
+/**
+ * Finalizes all DRAFT / PROCESSED payroll records for a given month and year.
+ */
+async function finalizeMonthlyPayroll({ month, year, employeeIds, finalizedBy = 'Administrator', actor = null, remarks, expectedLockVersion }) {
+  const effectiveActor = actor || { id: finalizedBy, role: 'ADMIN' };
+  const result = await finalizeMonthlyPayrollLocked({
+    month,
+    year,
+    employeeIds,
+    actor: effectiveActor,
+    remarks,
+    expectedLockVersion
+  });
+
+  const { statusCounts, totals } = aggregatePayrollTotals(result.records);
+
+  return {
+    ...result,
+    statusCounts,
+    totals
+  };
+}
+
+/**
+ * Updates the workflow status of a payroll record under strict lock & state machine rules.
+ */
+async function updatePayrollStatus(recordId, newStatus, { actor, reason, expectedLockVersion } = {}) {
+  return transitionPayrollRecordStatus({
+    recordId,
+    targetStatus: newStatus,
+    actor,
+    reason,
+    expectedLockVersion
+  });
 }
 
 module.exports = {
   processEmployeePayroll,
+  previewPayrollCalculation,
   processPayrollBatch,
-  updatePayrollStatus
+  getMonthlyPayrollSummary,
+  getEmployeePayrollHistory,
+  verifyMonthlyPayroll,
+  finalizeMonthlyPayroll,
+  updatePayrollStatus,
+  reversePayrollRecord,
+  reverseMonthlyPayroll,
+  correctPayrollRecord: (args) => correctPayrollRecord({ ...args, recalculateFn: processEmployeePayroll }),
+  getPayrollAuditLogs,
+  aggregatePayrollTotals
 };
