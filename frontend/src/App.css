@@ -1,0 +1,819 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  font-family: Arial, sans-serif;
+}
+
+body {
+  background: #f4f7fb;
+  color: #243247;
+}
+
+.app {
+  display: flex;
+  min-height: 100vh;
+}
+
+.sidebar {
+  width: 250px;
+  min-height: 100vh;
+  background: #142b49;
+  color: white;
+  padding: 28px 18px;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.sidebar h2 {
+  font-size: 25px;
+  letter-spacing: -1px;
+}
+
+.sidebar h2 span {
+  color: #39c6b0;
+}
+
+.brand-subtitle {
+  font-size: 9px;
+  letter-spacing: 2px;
+  color: #9aabc0;
+  margin-top: 7px;
+}
+
+.sidebar nav {
+  margin-top: 45px;
+}
+
+.menu-label {
+  color: #91a3ba;
+  font-size: 10px;
+  letter-spacing: 1.5px;
+  margin: 22px 10px 12px;
+}
+
+.sidebar nav a {
+  display: block;
+  text-decoration: none;
+  color: #d3dce8;
+  padding: 13px 12px;
+  border-radius: 8px;
+  margin-bottom: 7px;
+  font-size: 14px;
+}
+
+.sidebar nav a:hover,
+.sidebar nav a.active {
+  background: #244568;
+  color: #ffffff;
+}
+
+.sidebar-bottom {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: auto;
+  padding: 18px 5px 0;
+  border-top: 1px solid #34506e;
+}
+
+.avatar {
+  background: #39c6b0;
+  color: #142b49;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-weight: bold;
+}
+
+.sidebar-bottom strong,
+.sidebar-bottom small {
+  display: block;
+}
+
+.sidebar-bottom strong {
+  font-size: 13px;
+}
+
+.sidebar-bottom small {
+  color: #aab9ca;
+  margin-top: 4px;
+}
+
+.main {
+  flex: 1;
+  min-width: 0;
+}
+
+.topbar {
+  height: 72px;
+  background: white;
+  border-bottom: 1px solid #e8edf3;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 38px;
+  font-size: 14px;
+}
+
+.admin-label {
+  color: #178c7e;
+  font-weight: bold;
+}
+
+.content {
+  padding: 38px;
+}
+
+.welcome,
+.employee-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 30px;
+}
+
+.welcome h1,
+.employee-heading h1 {
+  font-size: 27px;
+  margin-bottom: 8px;
+  color: #173451;
+}
+
+.welcome p,
+.employee-heading p {
+  color: #7b8797;
+  font-size: 14px;
+}
+
+.welcome button,
+.employee-heading button,
+.form-actions button[type="submit"] {
+  background: #168f85;
+  color: white;
+  border: none;
+  padding: 13px 20px;
+  border-radius: 7px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+.welcome button:hover,
+.employee-heading button:hover,
+.form-actions button[type="submit"]:hover {
+  background: #11766e;
+}
+
+/* Dashboard */
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 18px;
+  margin-bottom: 28px;
+}
+
+.stat-card,
+.panel,
+.employee-panel,
+.form-panel {
+  background: white;
+  padding: 23px;
+  border: 1px solid #e8edf3;
+  border-radius: 12px;
+}
+
+.stat-card p {
+  color: #778497;
+  font-size: 13px;
+}
+
+.stat-card h2 {
+  font-size: 28px;
+  margin: 18px 0 8px;
+  color: #173451;
+}
+
+.stat-card small {
+  color: #168f85;
+  font-size: 12px;
+}
+
+.panel h2 {
+  font-size: 19px;
+  margin-bottom: 9px;
+}
+
+.panel>p {
+  color: #7b8797;
+  font-size: 14px;
+  margin-bottom: 25px;
+}
+
+.quick-links {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+}
+
+.quick-links div {
+  border: 1px solid #e7edf3;
+  border-radius: 9px;
+  padding: 20px;
+  color: #168f85;
+  font-size: 20px;
+}
+
+.quick-links strong,
+.quick-links small {
+  display: block;
+  color: #26384d;
+}
+
+.quick-links strong {
+  font-size: 14px;
+  margin-top: 13px;
+}
+
+.quick-links small {
+  color: #8490a0;
+  font-size: 12px;
+  margin-top: 7px;
+}
+
+/* Employee Master */
+
+.employee-page,
+.add-employee-page {
+  width: 100%;
+}
+
+.employee-panel {
+  padding: 25px;
+  overflow: hidden;
+}
+
+.employee-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  margin-bottom: 24px;
+}
+
+.employee-toolbar h2,
+.form-panel h2 {
+  color: #173451;
+  font-size: 19px;
+}
+
+.employee-toolbar input {
+  width: 300px;
+  max-width: 100%;
+  padding: 12px 15px;
+  border: 1px solid #dce4ed;
+  border-radius: 7px;
+  outline: none;
+}
+
+.employee-toolbar input:focus,
+.form-panel input:focus,
+.form-panel select:focus {
+  border-color: #168f85;
+  box-shadow: 0 0 0 3px rgba(22, 143, 133, 0.1);
+}
+
+.employee-table {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.employee-table table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 650px;
+}
+
+.employee-table th {
+  background: #f2f6fa;
+  color: #53657a;
+  text-align: left;
+  padding: 15px 12px;
+  font-size: 12px;
+}
+
+.employee-table td {
+  padding: 16px 12px;
+  border-bottom: 1px solid #edf0f4;
+  color: #45566b;
+  font-size: 13px;
+}
+
+.empty-message {
+  text-align: center;
+  padding: 35px !important;
+  color: #8995a5 !important;
+}
+
+.employee-note {
+  color: #8995a5;
+  font-size: 12px;
+  margin-top: 20px;
+}
+
+/* Add Employee Form */
+
+.add-employee-page .employee-heading {
+  margin-bottom: 25px;
+}
+
+.form-panel {
+  margin-bottom: 22px;
+  padding: 26px;
+}
+
+.form-panel h2 {
+  margin-bottom: 22px;
+}
+
+.form-panel>p {
+  color: #7b8797;
+  font-size: 13px;
+  margin-top: -10px;
+  margin-bottom: 20px;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 22px;
+}
+
+.form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  color: #40536a;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+.form-panel input:not([type="checkbox"]):not([type="file"]),
+.form-panel select {
+  width: 100%;
+  min-height: 44px;
+  padding: 11px 13px;
+  border: 1px solid #dce4ed;
+  border-radius: 7px;
+  background: white;
+  color: #243247;
+  outline: none;
+  font-size: 13px;
+}
+
+.eligibility-options {
+  display: flex;
+  gap: 35px;
+  margin-top: 25px;
+  flex-wrap: wrap;
+}
+
+.eligibility-options label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #40536a;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.eligibility-options input {
+  accent-color: #168f85;
+  width: 16px;
+  height: 16px;
+}
+
+.form-panel input[type="file"] {
+  display: block;
+  max-width: 100%;
+  padding: 12px;
+  border: 1px dashed #9aabbc;
+  border-radius: 8px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+
+.form-panel input[type="file"]::file-selector-button {
+  background: #e4f4f1;
+  color: #168f85;
+  border: none;
+  padding: 9px 13px;
+  border-radius: 5px;
+  margin-right: 12px;
+  cursor: pointer;
+}
+
+.form-panel>input[type="file"] {
+  margin-top: 10px;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 25px;
+}
+
+.secondary-btn {
+  background: white;
+  color: #40536a;
+  border: 1px solid #dce4ed;
+  padding: 12px 19px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-weight: bold;
+}
+
+.secondary-btn:hover {
+  background: #f2f6fa;
+}
+
+.form-note {
+  color: #8490a0;
+  font-size: 12px;
+  margin-top: 20px;
+  line-height: 1.6;
+}
+
+/* Responsive Design */
+
+@media (max-width: 1100px) {
+  .stats {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .quick-links {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 900px) {
+  .sidebar {
+    width: 210px;
+  }
+
+  .content {
+    padding: 25px;
+  }
+}
+
+@media (max-width: 650px) {
+  .app {
+    flex-direction: column;
+  }
+
+  .sidebar {
+    width: 100%;
+    min-height: auto;
+    padding: 18px;
+  }
+
+  .sidebar nav {
+    margin-top: 15px;
+  }
+
+  .sidebar-bottom {
+    margin-top: 20px;
+  }
+
+  .topbar {
+    padding: 0 18px;
+  }
+
+  .content {
+    padding: 18px;
+  }
+
+  .stats,
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .welcome,
+  .employee-heading,
+  .employee-toolbar {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .employee-toolbar input {
+    width: 100%;
+  }
+
+  .form-panel {
+    padding: 18px;
+  }
+}
+
+/* Spacing and Alignment Improvements */
+
+/* Main page spacing */
+.content {
+  padding: 32px 36px;
+}
+
+.welcome,
+.employee-heading {
+  margin-bottom: 26px;
+}
+
+/* Dashboard cards */
+.stats {
+  gap: 20px;
+  margin-bottom: 26px;
+}
+
+.stat-card {
+  padding: 25px;
+}
+
+.stat-card h2 {
+  margin: 15px 0 7px;
+}
+
+.panel {
+  padding: 26px;
+}
+
+.quick-links {
+  gap: 16px;
+}
+
+.quick-links div {
+  padding: 22px;
+}
+
+/* Employee directory */
+.employee-panel {
+  padding: 26px;
+}
+
+.employee-toolbar {
+  margin-bottom: 22px;
+}
+
+.employee-table th {
+  padding: 16px 14px;
+}
+
+.employee-table td {
+  padding: 17px 14px;
+}
+
+/* Form spacing */
+.form-panel {
+  padding: 28px;
+}
+
+.form-panel h2 {
+  margin-bottom: 25px;
+}
+
+.form-grid {
+  column-gap: 26px;
+  row-gap: 23px;
+}
+
+.form-grid>div {
+  min-width: 0;
+}
+
+.form-grid label {
+  margin-bottom: 9px;
+}
+
+.form-panel input:not([type="checkbox"]):not([type="file"]),
+.form-panel select {
+  min-height: 46px;
+}
+
+.eligibility-options {
+  margin-top: 28px;
+  gap: 30px;
+}
+
+.form-actions {
+  margin-top: 30px;
+}
+
+.form-note {
+  margin-top: 22px;
+}
+
+/* Buttons */
+.welcome button,
+.employee-heading button,
+.form-actions button,
+.secondary-btn {
+  min-height: 42px;
+}
+
+/* Profile headings */
+.form-panel h3 {
+  color: #173451;
+  font-size: 16px;
+  margin-top: 30px;
+  margin-bottom: 20px;
+}
+
+.form-panel h3:first-of-type {
+  margin-top: 0;
+}
+
+/* Responsive spacing */
+@media (max-width: 900px) {
+  .content {
+    padding: 24px;
+  }
+
+  .form-panel,
+  .employee-panel {
+    padding: 22px;
+  }
+}
+
+@media (max-width: 650px) {
+  .content {
+    padding: 16px;
+  }
+
+  .form-panel,
+  .employee-panel,
+  .panel {
+    padding: 18px;
+  }
+
+  .form-grid {
+    row-gap: 18px;
+  }
+
+  .stats {
+    gap: 14px;
+  }
+
+  .welcome,
+  .employee-heading {
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+}
+
+/* SalaryEnroll Sidebar Logo Color Fix */
+.sidebar>h2 {
+  color: #ffffff !important;
+}
+
+.sidebar>h2 span {
+  color: #35c6b2 !important;
+}
+
+/* Monthly Payroll Button and Note Spacing Fix */
+.form-panel .form-actions {
+  display: flex;
+  justify-content: flex-end;
+  position: static;
+  margin-top: 28px;
+  margin-bottom: 0;
+  clear: both;
+}
+
+.form-panel .form-note {
+  display: block;
+  width: 100%;
+  position: static;
+  margin-top: 22px;
+  margin-bottom: 10px;
+  text-align: center;
+  clear: both;
+}
+
+/* Employee Master Search and Filter Styling */
+
+.employee-panel .form-grid {
+  margin-bottom: 25px;
+}
+
+.employee-panel .form-grid label {
+  display: block;
+  margin-bottom: 10px;
+  color: #40536a;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+.employee-panel .form-grid input,
+.employee-panel .form-grid select {
+  width: 100%;
+  min-height: 46px;
+  padding: 11px 14px;
+  border: 1px solid #dce4ed;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #243247;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.employee-panel .form-grid input:focus,
+.employee-panel .form-grid select:focus {
+  border-color: #168f85;
+  box-shadow: 0 0 0 3px rgba(22, 143, 133, 0.1);
+}
+
+.employee-panel .form-grid input::placeholder {
+  color: #8995a5;
+}
+
+.employee-panel .employee-table {
+  margin-top: 10px;
+}
+
+/* Statutory Rules Tabs */
+
+.statutory-tab {
+  min-height: 42px;
+  min-width: 100px;
+  padding: 11px 20px;
+  border: 1px solid #dce4ed;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #40536a;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.2s ease;
+}
+
+.statutory-tab:hover {
+  border-color: #168f85;
+  color: #168f85;
+}
+
+.statutory-tab.active {
+  background: #168f85;
+  border-color: #168f85;
+  color: #ffffff;
+  box-shadow: 0 3px 8px rgba(22, 143, 133, 0.15);
+}
+
+.employee-panel>.panel {
+  margin-top: 25px;
+  border: 1px solid #e8edf3;
+  border-radius: 10px;
+}
+
+.employee-panel>.panel .form-grid {
+  margin-top: 24px;
+}
+
+.employee-panel>.panel .form-grid input {
+  width: 100%;
+  min-height: 46px;
+  padding: 11px 13px;
+  border: 1px solid #dce4ed;
+  border-radius: 7px;
+  background: #f8fafc;
+  color: #7b8797;
+}
+
+/* Employee Delete Button Styling */
+.employee-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.delete-btn {
+  min-height: 36px;
+  padding: 8px 14px;
+  border: 1px solid #f3caca;
+  border-radius: 7px;
+  background: #fff5f5;
+  color: #d93636;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.2s ease;
+}
+
+.delete-btn:hover {
+  background: #d93636;
+  border-color: #d93636;
+  color: #ffffff;
+}
